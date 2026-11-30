@@ -37,6 +37,9 @@ export interface SimStats {
   currentAgents: number;
   /** 总共进入过的人数 */
   totalEntered: number;
+  originalDinersEntered: number;
+  visitorsEntered: number;
+  originalDinersAbandonedQueue: number;
   /** 已完成用餐离开的人数 */
   totalServed: number;
   /** 因不耐烦离开的人数 */
@@ -73,6 +76,9 @@ export function createEmptyStats(windowCount: number, windows?: ServiceWindow[])
     elapsedTime: 0,
     currentAgents: 0,
     totalEntered: 0,
+    originalDinersEntered: 0,
+    visitorsEntered: 0,
+    originalDinersAbandonedQueue: 0,
     totalServed: 0,
     totalLeft: 0,
     queueLengths: new Array(windowCount).fill(0),

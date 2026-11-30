@@ -29,6 +29,8 @@ export interface Vec2 {
 }
 
 export interface AgentOptions {
+  id?: number;
+  source?: 'diner' | 'visitor';
   windowPreferences?: number[];
   queueTolerance?: number;
   enteredAtTime?: number;
@@ -38,6 +40,7 @@ let nextId = 0;
 
 export class Agent {
   readonly id: number;
+  readonly source: 'diner' | 'visitor';
   state: AgentState;
   position: Vec2;
   target: Vec2 | null = null;
@@ -62,7 +65,8 @@ export class Agent {
   stateDuration: number = 0;
 
   constructor(spawn: Vec2, speed: number, maxPatience: number, options: AgentOptions = {}) {
-    this.id = nextId++;
+    this.id = options.id ?? nextId++;
+    this.source = options.source ?? 'diner';
     this.state = AgentState.Entering;
     this.position = { ...spawn };
     this.speed = speed;
