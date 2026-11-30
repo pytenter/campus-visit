@@ -1,306 +1,142 @@
-import type { CSSProperties, ReactNode } from 'react';
-import {
-  AreaChart,
-  Area,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
-} from 'recharts';
-import type { SimStats, WindowRuntimeStats } from '../simulation/stats';
+import { useState, type CSSProperties } from 'react';
+import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import type { PickupPolicy } from '../simulation/config';
+import type { SimStats } from '../simulation/stats';
 
 export interface StatsHistoryPoint {
   time: number;
   queueTotal: number;
-  served: number;
   agents: number;
   avgWait: number;
   p95Wait: number;
-  seatUtilization: number;
-  abandonRate: number;
 }
 
 interface StatsPanelProps {
   stats: SimStats;
   history: StatsHistoryPoint[];
+  policy?: PickupPolicy;
 }
 
-/** 统计面板：显示实时指标与历史趋势图。 */
-export function StatsPanel({ stats, history }: StatsPanelProps) {
-  const busiestWindow = findBusiestWindow(stats.perWindow);
-  const topHotspot = stats.hotspots[0]?.label ?? '尚未形成热点';
-  const avgWindowUtilization = average(stats.perWindow.map((win) => win.utilization));
-  const recommendation = getRecommendation(stats, busiestWindow, topHotspot);
+export function StatsPanel({ stats, history, policy }: StatsPanelProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const busyWindow = stats.perWindow.reduce<(typeof stats.perWindow)[number] | undefined>(
+    (busiest, window) => window.queueLength > (busiest?.queueLength ?? 0) ? window : busiest,
+    undefined,
+  );
+  const windowUtilization = stats.perWindow.length === 0 ? 0 :
+    stats.perWindow.reduce((sum, window) => sum + window.utilization, 0) / stats.perWindow.length;
 
   return (
-    <section style={panelStyle}>
-      <div style={headerStyle}>
-        <div>
-          <div style={eyebrowStyle}>Live metrics</div>
-          <h2 style={titleStyle}>运行数据</h2>
+    <section className="sim-card sim-live" aria-labelledby="sim-live-title">
+      <div className="sim-card__header">
+        <h2 id="sim-live-title">3D 实时统计</h2>
+        <span className="sim-clock">仿真时间 <strong>{formatTime(stats.elapsedTime)}</strong></span>
+      </div>
+      <dl className="sim-metrics">
+        <Metric label="在场人数" value={stats.currentAgents} />
+        <Metric label="成功取餐" value={stats.totalPickedUp} tone="green" />
+        <Metric label="取餐前放弃" value={stats.totalLeft} tone="warm" />
+        <Metric label="总体 P95 等待" value={stats.totalPickedUp ? formatSeconds(stats.waitTimeP95) : '—'} />
+        <Metric label="完成堂食" value={stats.totalServed} />
+      </dl>
+
+      <details className="sim-details sim-live__details" onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
+        <summary>人群明细与趋势</summary>
+        <div className="sim-live__detail-layout">
+          <div className="sim-live__detail-metrics">
+            <table className="sim-live-table">
+              <thead>
+                <tr><th scope="col">原始到达意向</th><th scope="col">到达</th><th scope="col">取餐</th><th scope="col">放弃</th><th scope="col">P95</th></tr>
+              </thead>
+              <tbody>
+                {([
+                  ['原有线上意向', stats.cohorts.preorder],
+                  ['原有现场意向', stats.cohorts.walkIn],
+                ] as const).map(([label, cohort]) => (
+                  <tr key={label}>
+                    <th scope="row">{label}</th>
+                    <td>{cohort.arrived}</td><td>{cohort.pickedUp}</td><td>{cohort.abandoned}</td>
+                    <td>{cohort.pickedUp ? formatSeconds(cohort.waitTimeP95) : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <dl className="sim-metrics sim-metrics--small">
+              <Metric label="仍待取餐" value={stats.pendingPickup} />
+              <Metric label="满队拒绝" value={stats.totalQueueRejections} />
+              <Metric label="无座离开" value={stats.totalSeatFailures} />
+              <Metric label="每分钟取餐" value={stats.throughputPerMinute.toFixed(1)} />
+              <Metric label="平均等待" value={stats.totalPickedUp ? formatSeconds(stats.avgWaitTime) : '—'} />
+              <Metric label="座位利用" value={formatPercent(stats.seatUtilization)} />
+              <Metric label="峰值座位" value={formatPercent(stats.seatPeakUtilization)} />
+              <Metric label="窗口利用" value={formatPercent(windowUtilization)} />
+              {policy === 'timed-slots' && <Metric label="超额转现场" value={stats.slotFallbacks} />}
+            </dl>
+            <p className="sim-muted">
+              {busyWindow ? `当前最长队列为 ${busyWindow.name}（${busyWindow.queueLength} 人）。` : '当前没有排队。'}
+              {stats.hotspots[0] && ` 拥堵热点位于${stats.hotspots[0].label}。`}
+            </p>
+          </div>
+
+          {detailsOpen && history.length > 1 && (
+            <div className="sim-live__charts">
+              <h3 className="sim-live__chart-title">排队与在场人数</h3>
+              <ResponsiveContainer width="100%" height={112}>
+                <AreaChart data={history} margin={chartMargin}>
+                  <XAxis dataKey="time" tick={chartTick} tickFormatter={(value) => `${value} 秒`} />
+                  <YAxis tick={chartTick} width={32} allowDecimals={false} />
+                  <Tooltip contentStyle={tooltipStyle} labelFormatter={(value) => `第 ${value} 秒`} />
+                  <Area type="monotone" dataKey="queueTotal" name="排队人数" stroke="#f0b287" fill="#f0b287" fillOpacity={0.18} dot={false} isAnimationActive={false} />
+                  <Area type="monotone" dataKey="agents" name="在场人数" stroke="#91b7da" fill="#91b7da" fillOpacity={0.12} dot={false} isAnimationActive={false} />
+                </AreaChart>
+              </ResponsiveContainer>
+              <h3 className="sim-live__chart-title">等待时间</h3>
+              <ResponsiveContainer width="100%" height={112}>
+                <AreaChart data={history} margin={chartMargin}>
+                  <XAxis dataKey="time" tick={chartTick} tickFormatter={(value) => `${value} 秒`} />
+                  <YAxis tick={chartTick} width={32} />
+                  <Tooltip contentStyle={tooltipStyle} labelFormatter={(value) => `第 ${value} 秒`} />
+                  <Area type="monotone" dataKey="avgWait" name="平均等待（秒）" stroke="#b8e7c9" fill="#b8e7c9" fillOpacity={0.14} dot={false} isAnimationActive={false} />
+                  <Area type="monotone" dataKey="p95Wait" name="P95 等待（秒）" stroke="#f0b287" fill="transparent" dot={false} isAnimationActive={false} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
-        <div style={timeStyle}>{formatTime(stats.elapsedTime)}</div>
-      </div>
-
-      {/* 在 StatsPanel.tsx 中的 MetricSection "Live Status" 里 */}
-      <MetricSection title="Live Status">
-        <Metric label="在场人数" value={stats.currentAgents.toString()} tone="blue" />
-        <Metric label="已完成" value={stats.totalServed.toString()} tone="green" />
-        <Metric label="放弃离开" value={stats.totalLeft.toString()} tone="orange" />
-        {/* 【新增】：假设每个人均消费 15 元 */}
-        <Metric 
-          label="流失营业额" 
-          value={`¥${(stats.totalLeft * 15).toLocaleString()}`} 
-          tone="yellow" 
-        />
-      </MetricSection>
-
-      <MetricSection title="Efficiency">
-        <Metric label="吞吐/分钟" value={stats.throughputPerMinute.toFixed(1)} />
-        <Metric label="平均等待" value={`${stats.avgWaitTime.toFixed(1)}s`} />
-        <Metric label="P95 等待" value={`${stats.waitTimeP95.toFixed(1)}s`} tone="yellow" />
-      </MetricSection>
-
-      <MetricSection title="Resource Usage">
-        <Metric label="座位利用" value={formatPercent(stats.seatUtilization)} />
-        <Metric label="峰值座位" value={formatPercent(stats.seatPeakUtilization)} />
-        <Metric label="窗口利用" value={formatPercent(avgWindowUtilization)} />
-      </MetricSection>
-
-      <div style={insightStyle}>
-        <div style={insightTitleStyle}>System Insight</div>
-        <div>Current bottleneck: {busiestWindow?.name ?? 'None'} ({busiestWindow?.queueLength ?? 0} people)</div>
-        <div>Hotspot: {topHotspot}</div>
-        <div>Recommendation: {recommendation}</div>
-      </div>
-
-      <ChartTitle color="#E8874D">排队与在场人数</ChartTitle>
-      <ResponsiveContainer width="100%" height={104}>
-        <AreaChart data={history} margin={{ top: 6, right: 6, bottom: 0, left: -22 }}>
-          <defs>
-            <linearGradient id="queueGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#E8874D" stopOpacity={0.5} />
-              <stop offset="95%" stopColor="#E8874D" stopOpacity={0.05} />
-            </linearGradient>
-            <linearGradient id="agentsGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#4B8FD6" stopOpacity={0.45} />
-              <stop offset="95%" stopColor="#4B8FD6" stopOpacity={0.04} />
-            </linearGradient>
-          </defs>
-          <XAxis dataKey="time" tick={{ fill: '#8C9692', fontSize: 9 }} tickFormatter={(v) => `${v}s`} />
-          <YAxis tick={{ fill: '#8C9692', fontSize: 9 }} allowDecimals={false} />
-          <Tooltip contentStyle={tooltipStyle} labelFormatter={(v) => `${v}s`} />
-          <Area type="monotone" dataKey="queueTotal" stroke="#E8874D" fill="url(#queueGrad)" dot={false} isAnimationActive={false} />
-          <Area type="monotone" dataKey="agents" stroke="#4B8FD6" fill="url(#agentsGrad)" dot={false} isAnimationActive={false} />
-        </AreaChart>
-      </ResponsiveContainer>
-
-      <ChartTitle color="#8CCF9E">等待时间</ChartTitle>
-      <ResponsiveContainer width="100%" height={94}>
-        <AreaChart data={history} margin={{ top: 6, right: 6, bottom: 0, left: -22 }}>
-          <defs>
-            <linearGradient id="waitGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#8CCF9E" stopOpacity={0.48} />
-              <stop offset="95%" stopColor="#8CCF9E" stopOpacity={0.04} />
-            </linearGradient>
-          </defs>
-          <XAxis dataKey="time" tick={{ fill: '#8C9692', fontSize: 9 }} tickFormatter={(v) => `${v}s`} />
-          <YAxis tick={{ fill: '#8C9692', fontSize: 9 }} />
-          <Tooltip contentStyle={tooltipStyle} labelFormatter={(v) => `${v}s`} />
-          <Area type="monotone" dataKey="avgWait" stroke="#8CCF9E" fill="url(#waitGrad)" dot={false} isAnimationActive={false} />
-          <Area type="monotone" dataKey="p95Wait" stroke="#D7C66A" fill="transparent" dot={false} isAnimationActive={false} />
-        </AreaChart>
-      </ResponsiveContainer>
+      </details>
     </section>
   );
 }
 
-function MetricSection({ title, children }: { title: string; children: ReactNode }) {
+function Metric({ label, value, tone }: { label: string; value: number | string; tone?: 'green' | 'warm' }) {
   return (
-    <div style={metricSectionStyle}>
-      <div style={metricSectionTitleStyle}>{title}</div>
-      <div style={metricGridStyle}>{children}</div>
+    <div className="sim-metric" data-tone={tone}>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
     </div>
   );
 }
 
-function Metric({
-  label,
-  value,
-  tone = 'default',
-}: {
-  label: string;
-  value: string;
-  tone?: 'default' | 'blue' | 'green' | 'orange' | 'yellow';
-}) {
-  return (
-    <div style={metricStyle}>
-      <div style={metricLabelStyle}>{label}</div>
-      <div style={{ ...metricValueStyle, color: METRIC_TONES[tone] }}>{value}</div>
-    </div>
-  );
+function formatSeconds(value: number) {
+  return `${value.toFixed(1)} 秒`;
 }
 
-function ChartTitle({ color, children }: { color: string; children: string }) {
-  return <div style={{ ...chartTitleStyle, color }}>{children}</div>;
-}
-
-function findBusiestWindow(windows: WindowRuntimeStats[]): WindowRuntimeStats | undefined {
-  return windows
-    .slice()
-    .sort((a, b) => b.queueLength - a.queueLength || b.avgWaitTime - a.avgWaitTime)[0];
-}
-
-function average(values: number[]): number {
-  if (values.length === 0) return 0;
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-
-function getRecommendation(
-  stats: SimStats,
-  busiestWindow: WindowRuntimeStats | undefined,
-  hotspot: string,
-): string {
-  if (busiestWindow && busiestWindow.queueLength >= 10) {
-    return `Prioritize ${busiestWindow.name} or add quick-pick capacity.`;
-  }
-  if (stats.seatUtilization > 0.88) return 'Open overflow seating or guide diners to quieter areas.';
-  if (hotspot.includes('入口')) return 'Keep entrance channel clear for incoming flow.';
-  return 'System load is stable; continue monitoring.';
-}
-
-function formatPercent(value: number): string {
+function formatPercent(value: number) {
   return `${(value * 100).toFixed(0)}%`;
 }
 
-function formatTime(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+function formatTime(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  const remainder = Math.floor(seconds % 60);
+  return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
 }
 
-const panelStyle: CSSProperties = {
-  position: 'absolute',
-  bottom: 18,
-  left: 18,
-  zIndex: 10,
-  width: 386,
-  color: '#F8FAF5',
-  background: 'linear-gradient(180deg, rgba(20, 31, 36, 0.88), rgba(10, 16, 20, 0.84))',
-  border: '1px solid rgba(157, 216, 199, 0.18)',
-  borderRadius: 8,
-  padding: '14px',
-  fontFamily: 'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
-  boxShadow: '0 22px 70px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255,255,255,0.05)',
-  backdropFilter: 'blur(16px)',
-  pointerEvents: 'none',
-};
-
-const headerStyle: CSSProperties = {
-  display: 'flex',
-  justifyContent: 'space-between',
-  gap: 12,
-  alignItems: 'flex-start',
-  marginBottom: 10,
-};
-
-const eyebrowStyle: CSSProperties = {
-  color: '#9DD8C7',
-  fontSize: 11,
-  textTransform: 'uppercase',
-  letterSpacing: 0,
-};
-
-const titleStyle: CSSProperties = {
-  margin: '2px 0 0',
-  fontSize: 18,
-  lineHeight: 1,
-};
-
-const metricSectionStyle: CSSProperties = {
-  marginTop: 9,
-};
-
-const metricSectionTitleStyle: CSSProperties = {
-  color: '#9DD8C7',
-  fontSize: 10,
-  textTransform: 'uppercase',
-  letterSpacing: 0,
-  marginBottom: 5,
-  fontWeight: 760,
-};
-
-const timeStyle: CSSProperties = {
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-  color: '#D7C66A',
-  fontSize: 17,
-  fontWeight: 700,
-};
-
-const metricGridStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(3, 1fr)',
-  gap: 6,
-};
-
-const metricStyle: CSSProperties = {
-  background: 'rgba(255, 255, 255, 0.055)',
-  border: '1px solid rgba(255, 255, 255, 0.09)',
-  borderRadius: 6,
-  padding: '7px 6px',
-};
-
-const metricLabelStyle: CSSProperties = {
-  color: '#B9C4BF',
-  fontSize: 10,
-  marginBottom: 3,
-  whiteSpace: 'nowrap',
-};
-
-const metricValueStyle: CSSProperties = {
-  color: '#FFFFFF',
-  fontSize: 18,
-  fontWeight: 760,
-  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-};
-
-const insightStyle: CSSProperties = {
-  marginTop: 10,
-  paddingTop: 9,
-  borderTop: '1px solid rgba(255, 255, 255, 0.12)',
-  color: '#DCE4E0',
-  fontSize: 12,
-  lineHeight: 1.55,
-};
-
-const insightTitleStyle: CSSProperties = {
-  color: '#72B8FF',
-  fontSize: 10,
-  textTransform: 'uppercase',
-  letterSpacing: 0,
-  marginBottom: 4,
-  fontWeight: 760,
-};
-
-const chartTitleStyle: CSSProperties = {
-  fontSize: 11,
-  marginTop: 10,
-  marginBottom: 2,
-  fontWeight: 700,
-};
-
+const chartMargin = { top: 6, right: 8, bottom: 0, left: 0 };
+const chartTick = { fill: '#a9bcb5', fontSize: 10 };
 const tooltipStyle: CSSProperties = {
-  background: '#11181C',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: '#152321',
+  border: '1px solid #2e4140',
   borderRadius: 6,
-  color: '#FFFFFF',
-  fontSize: 11,
-};
-
-const METRIC_TONES = {
-  default: '#FFFFFF',
-  blue: '#72B8FF',
-  green: '#8CCF9E',
-  orange: '#E8874D',
-  yellow: '#D7C66A',
+  color: '#eff6f1',
+  fontSize: 12,
 };

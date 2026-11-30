@@ -5,6 +5,7 @@ export interface WindowLoad {
   queueLength: number;
   serviceMean: number;
   queueCapacity?: number;
+  estimatedWait?: number;
 }
 
 export interface WindowChoice {
@@ -13,11 +14,11 @@ export interface WindowChoice {
   estimatedWait: number;
 }
 
-function estimatedWait(load: WindowLoad): number {
-  return load.queueLength * Math.max(0.5, load.serviceMean);
+export function estimateWindowWait(load: WindowLoad): number {
+  return load.estimatedWait ?? load.queueLength * Math.max(0.5, load.serviceMean);
 }
 
-function canJoin(load: WindowLoad): boolean {
+export function canJoinWindow(load: WindowLoad): boolean {
   return load.queueCapacity === undefined || load.queueLength < load.queueCapacity;
 }
 
@@ -42,12 +43,12 @@ export function selectWindowByPreference(
 
   for (let fallbackLevel = 0; fallbackLevel < preferences.length; fallbackLevel++) {
     const load = byIndex.get(preferences[fallbackLevel]);
-    if (!load || !canJoin(load)) continue;
+    if (!load || !canJoinWindow(load)) continue;
     if (load.queueLength <= agent.queueTolerance) {
       return {
         windowIndex: load.index,
         fallbackLevel,
-        estimatedWait: estimatedWait(load),
+        estimatedWait: estimateWindowWait(load),
       };
     }
   }
@@ -56,17 +57,20 @@ export function selectWindowByPreference(
   const isTrendFollower = agent.isTrendFollower ?? false;
 
   const fallback = loads
-    .filter(canJoin)
-    .slice()
+    .filter(canJoinWindow)
     // 正常人挑等待最短的队 (a-b)，从众者反而去挤等待最长的队 (b-a)
     .sort((a, b) => isTrendFollower
-        ? estimatedWait(b) - estimatedWait(a)
-        : estimatedWait(a) - estimatedWait(b)
-    )[0] ?? loads[0];
+        ? estimateWindowWait(b) - estimateWindowWait(a)
+        : estimateWindowWait(a) - estimateWindowWait(b)
+    )[0];
+
+  if (!fallback) {
+    return { windowIndex: -1, fallbackLevel: preferences.length, estimatedWait: Infinity };
+  }
 
   return {
     windowIndex: fallback.index,
     fallbackLevel: preferences.length,
-    estimatedWait: estimatedWait(fallback),
+    estimatedWait: estimateWindowWait(fallback),
   };
 }

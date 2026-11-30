@@ -1,5 +1,6 @@
 import { useMemo, useRef } from 'react';
-import { Billboard, Text } from '@react-three/drei';
+import { Billboard } from '@react-three/drei';
+import { SceneLabel } from './SceneLabel';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { HeatmapCell, WindowRuntimeStats } from '../simulation/stats';
@@ -14,19 +15,11 @@ interface CanteenProps {
   heatmap: HeatmapCell[];
   showHeatmap: boolean;
   warningThreshold: number;
+  recommendedWindow?: number;
 }
 
 const CHAIR_FREE = new THREE.Color('#A07040');
 const CHAIR_OCCUPIED = new THREE.Color('#66BB6A');
-const CATEGORY_LABELS: Record<string, string> = {
-  面食: 'Noodles',
-  快餐: 'Set Meal',
-  盖饭: 'Rice Bowl',
-  清真: 'Special',
-  风味: 'Fast Food',
-  小吃: 'Drinks',
-  增设快取: 'Quick Pick',
-};
 
 /** 渲染单个座位，并根据占用状态动态改变颜色。 */
 function ChairMesh({ seat }: { seat: Seat }) {
@@ -88,9 +81,11 @@ function TableMesh({ x, z }: { x: number; z: number }) {
 function ServiceWindowMesh({
   win,
   queueLength,
+  recommended,
 }: {
   win: ServiceWindow;
   queueLength: number;
+  recommended: boolean;
 }) {
   const signColors = [
     '#C94C4C',
@@ -111,9 +106,9 @@ function ServiceWindowMesh({
       </mesh>
       <mesh position={[win.position.x, 1.3, win.position.z]} castShadow>
         <boxGeometry args={[1.25, 0.38, 0.1]} />
-        <meshStandardMaterial color={signColors[win.id % signColors.length]} />
+        <meshStandardMaterial color={win.preorderOnly ? '#72C9B8' : signColors[win.id % signColors.length]} />
       </mesh>
-      <Text
+      <SceneLabel
         position={[win.position.x, 1.56, win.position.z - 0.1]}
         fontSize={0.32}
         color="#FFFFFF"
@@ -123,8 +118,8 @@ function ServiceWindowMesh({
         outlineWidth={0.01}
       >
         {win.id + 1}
-      </Text>
-      <Text
+      </SceneLabel>
+      <SceneLabel
         position={[win.position.x + 0.1, 1.08, win.position.z - 0.52]}
         fontSize={0.16}
         color="#F7F2E8"
@@ -133,9 +128,9 @@ function ServiceWindowMesh({
         outlineColor="#11181C"
         outlineWidth={0.006}
       >
-        {CATEGORY_LABELS[win.category] ?? win.category}
-      </Text>
-      <Text
+        {win.preorderOnly ? '预点单专窗' : win.category}
+      </SceneLabel>
+      <SceneLabel
         position={[win.queueStart.x + 0.8, 0.08, win.queueStart.z - 0.42]}
         rotation={[-Math.PI / 2, 0, 0]}
         fontSize={0.36}
@@ -143,12 +138,13 @@ function ServiceWindowMesh({
         anchorX="center"
         anchorY="middle"
       >
-        {`Q ${queueLength}`}
-      </Text>
+        {`队列 ${queueLength}`}
+      </SceneLabel>
       <mesh position={[win.queueStart.x + 4.8, 0.025, win.queueStart.z]} rotation={[-Math.PI / 2, 0, 0]}>
         <planeGeometry args={[10, 0.72]} />
-        <meshStandardMaterial color="#E8E3D5" transparent opacity={0.18} emissive="#29302C" emissiveIntensity={0.08} />
+        <meshStandardMaterial color={recommended ? '#AFEDC4' : '#E8E3D5'} transparent opacity={recommended ? 0.5 : 0.18} emissive="#29302C" emissiveIntensity={0.08} />
       </mesh>
+      {recommended && <SceneLabel position={[win.position.x, 2.05, win.position.z - 0.1]} fontSize={0.3} color="#AFEDC4" outlineWidth={0.015}>候选较快</SceneLabel>}
     </group>
   );
 }
@@ -224,8 +220,6 @@ function CongestionMarker({
 }) {
   const ringRef = useRef<THREE.Mesh>(null);
   const materialRef = useRef<THREE.MeshBasicMaterial>(null);
-  const eta = Math.round(stat.queueLength * Math.max(1, stat.serviceMean));
-
   useFrame(({ clock }) => {
     const pulse = (Math.sin(clock.elapsedTime * 4.4 + win.id) + 1) / 2;
     if (ringRef.current) {
@@ -251,9 +245,9 @@ function CongestionMarker({
           <planeGeometry args={[3.25, 1.45]} />
           <meshBasicMaterial color="#1B0808" transparent opacity={0.82} depthWrite={false} />
         </mesh>
-        <Text fontSize={0.22} color="#FFE7E3" anchorX="center" anchorY="middle" lineHeight={1.18}>
-          {`! Window ${win.id + 1} Congested\nQueue: ${stat.queueLength}\nETA: ${eta}s`}
-        </Text>
+        <SceneLabel fontSize={0.22} color="#FFE7E3" anchorX="center" anchorY="middle" lineHeight={1.18}>
+          {`${win.id + 1} 号窗排队较长\n当前 ${stat.queueLength} 人`}
+        </SceneLabel>
       </Billboard>
     </group>
   );
@@ -293,7 +287,7 @@ function CampusLabels({ layout }: { layout: CanteenLayout }) {
 
   return (
     <group>
-      <Text
+      <SceneLabel
         position={[layout.width / 2, 0.09, layout.depth - 1.15]}
         rotation={textRot}
         fontSize={0.62}
@@ -301,9 +295,9 @@ function CampusLabels({ layout }: { layout: CanteenLayout }) {
         anchorX="center"
         anchorY="middle"
       >
-        Minghu Canteen Digital Twin
-      </Text>
-      <Text
+        明湖食堂模拟场景
+      </SceneLabel>
+      <SceneLabel
         position={[layout.entrance.x, 0.11, layout.entrance.z + 1.35]}
         rotation={textRot}
         fontSize={0.42}
@@ -311,9 +305,9 @@ function CampusLabels({ layout }: { layout: CanteenLayout }) {
         anchorX="center"
         anchorY="middle"
       >
-        ENTRANCE
-      </Text>
-      <Text
+        入口
+      </SceneLabel>
+      <SceneLabel
         position={[layout.exit.x, 0.11, layout.exit.z - 1.35]}
         rotation={textRot}
         fontSize={0.42}
@@ -321,9 +315,9 @@ function CampusLabels({ layout }: { layout: CanteenLayout }) {
         anchorX="center"
         anchorY="middle"
       >
-        EXIT
-      </Text>
-      <Text
+        出口
+      </SceneLabel>
+      <SceneLabel
         position={[layout.width * 0.72, 0.1, 1.1]}
         rotation={textRot}
         fontSize={0.36}
@@ -331,8 +325,8 @@ function CampusLabels({ layout }: { layout: CanteenLayout }) {
         anchorX="center"
         anchorY="middle"
       >
-        SEATING AREA A / B
-      </Text>
+        就餐座位区
+      </SceneLabel>
     </group>
   );
 }
@@ -345,6 +339,7 @@ export function Canteen({
   heatmap,
   showHeatmap,
   warningThreshold,
+  recommendedWindow,
 }: CanteenProps) {
   const { width, depth } = layout;
 
@@ -402,6 +397,7 @@ export function Canteen({
           key={`window-${win.id}`}
           win={win}
           queueLength={queueLengths[win.id] ?? 0}
+          recommended={recommendedWindow === win.id}
         />
       ))}
 

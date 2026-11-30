@@ -19,9 +19,9 @@ export function VoxelAgent({ agent }: VoxelAgentProps) {
   const timeRef = useRef(0);
   const color = STATE_COLORS[agent.state];
   
-  // 【修改点】：如果是手机点餐 VIP，脚底光环强行显示为金黄色 (#FFD700)
-  const ringColor = agent.isMobileOrder 
-    ? '#bbff00' 
+  // 光环跟随原始意向，限额转排现场时也可追踪同一批学生。
+  const ringColor = agent.initialIntent === 'preorder'
+    ? '#bbff00'
     : (STATE_RING_COLORS[agent.state] ?? '#FFFFFF');
 
   useFrame((_, delta) => {

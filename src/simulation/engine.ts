@@ -1,12 +1,21 @@
-import { Agent, AgentState, resetAgentIds } from './agent';
+import type { CustomerIntent } from './agent';
+import { Agent, AgentState } from './agent';
 import type { SimulationConfig } from './config';
-import { DEFAULT_CONFIG, createScenarioConfig, minghuLunchPeak } from './config';
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_PREORDER_SHARE,
+  DEFAULT_TIMED_SLOT_CAPACITY,
+  DEFAULT_TIMED_SLOT_SECONDS,
+  MINGHU_BASE_WINDOW_COUNT,
+  createScenarioConfig,
+  minghuLunchPeak,
+} from './config';
 import type { CanteenLayout } from './layout';
 import { createDefaultLayout, createScenarioLayout } from './layout';
-import type { HeatmapCell, Hotspot, SimStats } from './stats';
+import type { CohortResult, CohortStats, HeatmapCell, Hotspot, SimStats } from './stats';
 import { createEmptyStats } from './stats';
 import type { WindowLoad } from './routing';
-import { selectWindowByPreference } from './routing';
+import { canJoinWindow, estimateWindowWait, selectWindowByPreference } from './routing';
 import { StateMachineExecutor } from './state-machine/executor';
 import { STATE_TRANSITION_RULES } from './state-machine/rules';
 import type { Effect } from './state-machine/types';
@@ -18,8 +27,14 @@ interface WindowQueue {
   serving: Agent | null;
   busyTime: number;
   servedCount: number;
-  waitTimes: number[];
+  totalWaitTime: number;
   maxQueueLength: number;
+}
+
+type CohortObservations = Omit<CohortResult, 'waits'> & { waits: number[] };
+
+function emptyCohort(): CohortObservations {
+  return { arrived: 0, pickedUp: 0, abandoned: 0, waits: [] };
 }
 
 const FSM_MANAGED_STATES = new Set<AgentState>([
@@ -45,10 +60,13 @@ export function samplePositiveNormal(
   min = 0.5,
 ): number {
   if (std <= 0) return Math.max(min, mean);
+  return Math.max(min, mean + sampleStandardNormal(random) * std);
+}
+
+function sampleStandardNormal(random: () => number): number {
   const u1 = Math.max(random(), 1e-6);
   const u2 = Math.max(random(), 1e-6);
-  const z0 = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-  return Math.max(min, mean + z0 * std);
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
 }
 
 /** 仿真引擎核心，负责 Agent 生命周期、队列、热力图和统计更新。 */
@@ -62,11 +80,16 @@ export class SimulationEngine {
   private arrivalAccum = 0;
   private running = false;
   private waitTimes: number[] = [];
-  private cycleTimes: number[] = [];
+  private reportedPickupCount = 0;
+  private totalCycleTime = 0;
+  private cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
+  private currentSlot = -1;
+  private bookedInSlot = 0;
   private heatmap: number[][] = [];
   private heatmapCols = 0;
   private heatmapRows = 0;
-  private random: () => number;
+  private customerRandom: () => number;
+  private movementRandom: () => number;
 
   /** FSM 执行器：负责状态转移条件检查，返回 effects 列表 */
   private fsmExecutor: StateMachineExecutor;
@@ -77,8 +100,8 @@ export class SimulationEngine {
     this.layout = this.createLayout();
     this.stats = createEmptyStats(this.config.windowCount, this.layout.windows);
     this.windowQueues = this.createWindowQueues();
-    this.random = createSeededRandom(this.config.seed ?? 1);
-    this.heatmap = [];
+    this.customerRandom = createSeededRandom(this.config.seed ?? 1);
+    this.movementRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x9e3779b9);
     this.resetHeatmap();
 
     const fsmRules = STATE_TRANSITION_RULES.filter(
@@ -91,15 +114,19 @@ export class SimulationEngine {
   /** 重置仿真状态，用于重新开始或切换场景时清理旧数据。 */
   reset(config?: SimulationConfig) {
     if (config) this.config = this.normalizeConfig(config);
-    resetAgentIds();
     this.layout = this.createLayout();
     this.agents = [];
     this.stats = createEmptyStats(this.config.windowCount, this.layout.windows);
     this.windowQueues = this.createWindowQueues();
     this.arrivalAccum = 0;
     this.waitTimes = [];
-    this.cycleTimes = [];
-    this.random = createSeededRandom(this.config.seed ?? 1);
+    this.reportedPickupCount = 0;
+    this.totalCycleTime = 0;
+    this.cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
+    this.currentSlot = -1;
+    this.bookedInSlot = 0;
+    this.customerRandom = createSeededRandom(this.config.seed ?? 1);
+    this.movementRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x9e3779b9);
     this.resetHeatmap();
   }
 
@@ -117,34 +144,82 @@ export class SimulationEngine {
     this.running = false;
   }
 
+  getCohortResults(): Record<CustomerIntent, CohortResult> {
+    const { walkIn, preorder } = this.cohorts;
+    return {
+      walkIn: { ...walkIn, waits: [...walkIn.waits] },
+      preorder: { ...preorder, waits: [...preorder.waits] },
+    };
+  }
+
   /** 当前窗口负载快照，包含正在服务的人 */
   getWindowLoads(): WindowLoad[] {
     return this.windowQueues.map((queue, index) => {
       const win = this.layout.windows[index];
+      const serviceMean = Math.max(0.5, win.serviceMean);
+      const remainingService = queue.serving
+        ? Math.max(0.5, serviceMean - queue.serving.stateTimer)
+        : 0;
       return {
         index,
         queueLength: queue.agents.length + (queue.serving ? 1 : 0),
-        serviceMean: win?.serviceMean ?? this.config.serviceTime,
-        queueCapacity: win?.queueCapacity,
+        serviceMean,
+        queueCapacity: win.queueCapacity,
+        estimatedWait: remainingService + queue.agents.length * serviceMean,
       };
     });
   }
 
   /** 为 Agent 选择最优窗口，基于偏好和队列负载。 */
   chooseWindowForAgent(agent: Agent) {
-    return selectWindowByPreference(agent, this.getWindowLoads());
+    let loads = this.getWindowLoads();
+    const policy = this.config.pickupPolicy;
+    if (policy === 'dedicated') {
+      loads = loads.filter(({ index }) =>
+        Boolean(this.layout.windows[index].preorderOnly) === agent.isMobileOrder);
+    }
+
+    if (policy === 'timed-slots') {
+      if (agent.isMobileOrder) {
+        // 已下单顾客的餐品绑在原先选择的窗口，仍与现场顾客同队。
+        const favorite = loads.find(({ index }) => index === agent.windowPreferences[0]) ?? loads[0];
+        return selectWindowByPreference(agent, favorite ? [favorite] : []);
+      }
+
+      const available = loads.filter(canJoinWindow);
+      const preferred = agent.windowPreferences
+        .map((index) => available.find((load) => load.index === index))
+        .filter((load) => load !== undefined)
+        .slice(0, 2);
+      const quickest = (preferred.length > 0 ? preferred : available)
+        .reduce<WindowLoad | undefined>((best, candidate) =>
+          !best || estimateWindowWait(candidate) < estimateWindowWait(best) ? candidate : best,
+        undefined);
+      return quickest
+        ? {
+            windowIndex: quickest.index,
+            fallbackLevel: Math.max(0, agent.windowPreferences.indexOf(quickest.index)),
+            estimatedWait: estimateWindowWait(quickest),
+          }
+        : { windowIndex: -1, fallbackLevel: 0, estimatedWait: Infinity };
+    }
+
+    return selectWindowByPreference(agent, loads);
   }
 
   /** 推进一个时间步，执行到达、移动、队列和统计更新。 */
   step(dt: number) {
-    if (!this.running) return;
+    if (!this.running || !Number.isFinite(dt) || dt <= 0) return;
 
+    const previousTime = this.stats.elapsedTime;
     this.stats.elapsedTime += dt;
-
-    this.arrivalAccum += this.getArrivalRate() * dt;
-    while (this.arrivalAccum >= 1) {
-      this.arrivalAccum -= 1;
-      this.spawnAgent();
+    const arrivalEnd = Math.min(this.stats.elapsedTime, this.config.arrivalCutoffSeconds ?? Infinity);
+    if (arrivalEnd > previousTime) {
+      this.arrivalAccum += this.getArrivalRate((previousTime + arrivalEnd) / 2) * (arrivalEnd - previousTime);
+      while (this.arrivalAccum >= 1 - 1e-9) {
+        this.arrivalAccum = Math.max(0, this.arrivalAccum - 1);
+        this.spawnAgent(arrivalEnd);
+      }
     }
 
     for (const agent of this.agents) {
@@ -152,20 +227,26 @@ export class SimulationEngine {
     }
 
     this.updateWindowQueues(dt);
-    this.recordHeatmap(dt);
+    if (this.config.collectHeatmap !== false) this.recordHeatmap(dt);
     this.updateStats();
   }
 
   private normalizeConfig(config: SimulationConfig): SimulationConfig {
+    const policyConfig = {
+      pickupPolicy: config.pickupPolicy ?? 'shared-priority',
+      preorderShare: Math.max(0, Math.min(1, config.preorderShare ?? DEFAULT_PREORDER_SHARE)),
+      timedSlotSeconds: Math.max(0.1, config.timedSlotSeconds ?? DEFAULT_TIMED_SLOT_SECONDS),
+      timedSlotCapacity: Math.max(0, Math.floor(config.timedSlotCapacity ?? DEFAULT_TIMED_SLOT_CAPACITY)),
+    };
     if (config.scenario) {
       return {
         ...DEFAULT_CONFIG,
         ...config,
+        ...policyConfig,
         scenarioId: config.scenarioId ?? config.scenario.id,
         scenarioName: config.scenarioName ?? config.scenario.name,
         windowCount: config.scenario.windows.length,
         seatCount: config.seatCount ?? config.scenario.seats.count,
-        // 优先使用传入的 arrivalProfile，其次使用场景的，最后使用 config 中的
         arrivalProfile: config.arrivalProfile ?? config.scenario.arrivalProfile,
         agentProfile: config.agentProfile ?? config.scenario.agentProfile,
         diningTime: config.diningTime ?? config.scenario.diningTime,
@@ -178,24 +259,30 @@ export class SimulationEngine {
     return {
       ...DEFAULT_CONFIG,
       ...config,
+      ...policyConfig,
       windowCount: config.windowCount,
       seatCount: config.seatCount,
     };
   }
 
   private createLayout(): CanteenLayout {
-    // 如果选择了场景（如午高峰），调用 createScenarioLayout 并传入最新的 seatCount
-    if (this.config.scenario) {
-      return createScenarioLayout(this.config.scenario, this.config.seatCount);
+    const { scenario, seatCount, serviceTime, windowCount } = this.config;
+    const layout = scenario
+      ? createScenarioLayout(scenario, seatCount)
+      : createDefaultLayout(windowCount, seatCount);
+    this.config.seatCount = layout.seats.length;
+    if (!scenario) {
+      for (const win of layout.windows) {
+        win.serviceMean = serviceTime;
+        win.serviceStd = Math.max(0.5, serviceTime * 0.18);
+      }
     }
-    
-    // 如果没有场景，使用默认布局生成器（这一行原本就带了 seatCount）
-    const layout = createDefaultLayout(this.config.windowCount, this.config.seatCount);
-    layout.windows = layout.windows.map((win) => ({
-      ...win,
-      serviceMean: this.config.serviceTime,
-      serviceStd: Math.max(0.5, this.config.serviceTime * 0.18),
-    }));
+    if (this.config.pickupPolicy === 'dedicated' && layout.windows.length > 0) {
+      const win = layout.windows[Math.min(MINGHU_BASE_WINDOW_COUNT, layout.windows.length) - 1];
+      win.preorderOnly = true;
+      win.name = `${win.id + 1}号 预点单取餐`;
+      win.category = '预点单取餐';
+    }
     return layout;
   }
 
@@ -205,12 +292,18 @@ export class SimulationEngine {
       serving: null,
       busyTime: 0,
       servedCount: 0,
-      waitTimes: [],
+      totalWaitTime: 0,
       maxQueueLength: 0,
     }));
   }
 
   private resetHeatmap() {
+    if (this.config.collectHeatmap === false) {
+      this.heatmap = [];
+      this.heatmapCols = 0;
+      this.heatmapRows = 0;
+      return;
+    }
     const cellSize = this.config.heatmapCellSize ?? 1;
     this.heatmapCols = Math.max(1, Math.ceil(this.layout.width / cellSize));
     this.heatmapRows = Math.max(1, Math.ceil(this.layout.depth / cellSize));
@@ -219,11 +312,10 @@ export class SimulationEngine {
     );
   }
 
-  private getArrivalRate(): number {
+  private getArrivalRate(t: number): number {
     const profile = this.config.arrivalProfile;
     if (!profile) return this.config.arrivalRate;
 
-    const t = this.stats.elapsedTime;
     if (t < profile.warmupSeconds) {
       const k = t / Math.max(profile.warmupSeconds, 1);
       return profile.baseRate + (profile.peakRate - profile.baseRate) * k;
@@ -242,8 +334,9 @@ export class SimulationEngine {
   }
 
   /** 生成新的 Agent，设置初始位置、偏好、耐心和队列容忍度。 */
-  private spawnAgent() {
-    const jitter = (this.random() - 0.5) * 4;
+  private spawnAgent(enteredAtTime: number) {
+    const random = this.customerRandom;
+    const jitter = (random() - 0.5) * 4;
     const spawn = {
       x: this.layout.entrance.x + jitter,
       z: this.layout.entrance.z - 1,
@@ -251,51 +344,69 @@ export class SimulationEngine {
     const profile = this.config.agentProfile ?? DEFAULT_CONFIG.agentProfile;
     const queueTolerance = Math.round(
       samplePositiveNormal(
-        this.random,
+        random,
         profile?.queueToleranceMean ?? 5,
         profile?.queueToleranceStd ?? 1.5,
         0,
       ),
     );
     const maxPatience = samplePositiveNormal(
-      this.random,
+      random,
       this.config.maxPatience,
       this.config.maxPatience * 0.12,
       15,
     );
+    const intent = random() < (this.config.preorderShare ?? DEFAULT_PREORDER_SHARE)
+      ? 'preorder'
+      : 'walkIn';
+    // 窗口增减改变可选窗口数，但不改变生成后续顾客时的随机数位置。
+    const preferenceRandom = createSeededRandom(Math.floor(random() * 0x100000000));
     const agent = new Agent(spawn, this.config.moveSpeed, maxPatience, {
-      windowPreferences: this.createWindowPreferences(),
+      id: this.stats.totalEntered,
+      windowPreferences: this.createWindowPreferences(preferenceRandom),
       queueTolerance,
-      enteredAtTime: this.stats.elapsedTime,
+      enteredAtTime,
+      initialIntent: intent,
+      serviceVariation: sampleStandardNormal(random),
+      diningDuration: samplePositiveNormal(random, this.config.diningTime, this.config.diningTime * 0.2, 2),
     });
-
-    // 15% 的概率生成手机预点单的 VIP 顾客
-    agent.isMobileOrder = this.random() < 0.15;
-    // 20% 的人有“网红打卡/羊群效应”心理（由种子随机数确定，保证可复现）
-    agent.isTrendFollower = this.random() < 0.2;
+    agent.isTrendFollower = random() < 0.2;
+    if (agent.isMobileOrder && this.config.pickupPolicy === 'timed-slots') {
+      this.bookPickupSlot(agent);
+    }
     this.agents.push(agent);
+    this.cohorts[intent].arrived++;
     this.stats.totalEntered++;
   }
 
-  private createWindowPreferences(): number[] {
-    const preferences = this.layout.windows.map((win) => win.id);
-    if (preferences.length === 0) return preferences;
-
-    for (let i = preferences.length - 1; i > 0; i--) {
-      const j = Math.floor(this.random() * (i + 1));
-      [preferences[i], preferences[j]] = [preferences[j], preferences[i]];
+  private bookPickupSlot(agent: Agent) {
+    const slotTime = this.config.timedSlotSeconds ?? DEFAULT_TIMED_SLOT_SECONDS;
+    const slot = Math.floor((agent.enteredAtTime + 1e-9) / slotTime);
+    if (slot !== this.currentSlot) {
+      this.currentSlot = slot;
+      this.bookedInSlot = 0;
     }
+    if (this.bookedInSlot < (this.config.timedSlotCapacity ?? DEFAULT_TIMED_SLOT_CAPACITY)) {
+      this.bookedInSlot++;
+    } else {
+      agent.isMobileOrder = false;
+      this.stats.slotFallbacks++;
+    }
+  }
 
+  private createWindowPreferences(random: () => number): number[] {
     const profile = this.config.agentProfile ?? DEFAULT_CONFIG.agentProfile;
-    if ((profile?.preferenceNoise ?? 0) < this.random()) {
-      const fastFirst = preferences
-        .slice()
-        .sort((a, b) => this.layout.windows[a].serviceMean - this.layout.windows[b].serviceMean);
-      const favorite = preferences[0];
-      return [favorite, ...fastFirst.filter((id) => id !== favorite)];
+    const prefersFastFallback = random() > (profile?.preferenceNoise ?? 0);
+    const regularCount = this.layout.windows.length - (this.config.extraWindowCount ?? 0);
+    const preferences = this.layout.windows.map((_, index) => ({ index, priority: random() }))
+      .sort((a, b) => a.priority - b.priority);
+    const favorite = preferences.find(({ index }) => index < regularCount) ?? preferences[0];
+    if (!favorite) return [];
+    const fallback = preferences.filter(({ index }) => index !== favorite.index);
+    if (prefersFastFallback) {
+      fallback.sort((a, b) => this.layout.windows[a.index].serviceMean - this.layout.windows[b.index].serviceMean);
     }
-
-    return preferences;
+    return [favorite.index, ...fallback.map(({ index }) => index)];
   }
 
   /** 推进单个 Agent 的状态机和动作行为。 */
@@ -351,14 +462,10 @@ export class SimulationEngine {
 
   /** Queuing tick：继续向排队位置移动，减少耐心值 */
   private tickQueuing(agent: Agent, dt: number) {
+    this.updateQueueTarget(agent);
     agent.moveToward(dt);
     agent.stateTimer += dt;
     agent.patience -= dt;
-    
-    // 【新增】：在排队时调用跳槽检测
-    this.trySwapQueue(agent, dt);
-
-    this.updateQueueTarget(agent);
   }
 
   /** Ordering tick：走向窗口柜台（服务计时由 updateWindowQueues 管理） */
@@ -370,28 +477,22 @@ export class SimulationEngine {
 
   private tickFindingSeat(agent: Agent, dt: number) {
     if (agent.assignedSeat < 0) {
-      // 仍未找到座位：持续消耗耐心，耐心耗尽后由 RULE_FINDING_SEAT_TO_LEAVING 触发离开
       agent.patience -= dt;
-      // 1. 尝试找空座
+      // 已耗尽耐心的顾客会在本步离开，不先占下一个空座。
+      if (agent.patience <= 0) return;
       const seat = this.layout.seats.find((candidate) => !candidate.occupied);
       if (seat) {
         seat.occupied = true;
         agent.assignedSeat = seat.id;
         agent.target = { ...seat.position };
       } else {
-        // 2. 【新增】：全场爆满时的“巡逻逻辑”
-        // 如果没有目标，或者已经走到了上一个巡逻点，就再随机选一个就餐区的新坐标
         if (!agent.target) {
           agent.target = {
-            x: 18 + this.random() * 15, // 限制在就餐区 X 坐标范围 (18~33)
-            z: 2 + this.random() * 18,  // 限制在就餐区 Z 坐标范围 (2~20)
+            x: this.layout.width * (0.52 + this.movementRandom() * 0.4),
+            z: this.layout.depth * (0.1 + this.movementRandom() * 0.8),
           };
         }
-        // 缓慢地在就餐区踱步（降低移动速度以表现“四处张望”的状态）
-        const originalSpeed = agent.speed;
-        agent.speed = originalSpeed * 0.6; 
-        agent.moveToward(dt);
-        agent.speed = originalSpeed; // 恢复速度
+        agent.moveToward(dt * 0.6);
       }
       return;
     }
@@ -406,7 +507,6 @@ export class SimulationEngine {
     agent.moveToward(dt);
   }
 
-  // 在 engine.ts 修改 updateQueueTarget
   private updateQueueTarget(agent: Agent) {
     if (agent.assignedWindow < 0) return;
     const queue = this.windowQueues[agent.assignedWindow];
@@ -416,33 +516,20 @@ export class SimulationEngine {
     if (posInQueue < 0) return;
 
     const win = this.layout.windows[agent.assignedWindow];
-    
-    // 【新增】：利用 agent.id 生成伪随机偏移量，让他左右稍微错开一点站着
-    // 用 Math.sin(agent.id) 可以保证同一个人的偏移是固定的，不会发生抖动
-    const jitterX = Math.sin(agent.id * 12.3) * 0.25; 
-    const jitterZ = Math.cos(agent.id * 7.8) * 0.25;
+    const jitterX = Math.sin(agent.id * 12.3) * 0.10;
+    const jitterZ = Math.cos(agent.id * 7.8) * 0.18;
 
     agent.target = {
-      x: win.queueStart.x + win.queueDirection.x * posInQueue * 1.2 + jitterX,
-      z: win.queueStart.z + win.queueDirection.z * posInQueue * 1.2 + jitterZ,
+      x: win.queueStart.x + win.queueDirection.x * posInQueue * 0.7 + jitterX,
+      z: win.queueStart.z + win.queueDirection.z * posInQueue * 0.7 + jitterZ,
     };
   }
 
   private handleChoosingWindow(agent: Agent) {
-    const loads = this.getWindowLoads();
-
-    // 【目标 6】：刚进来发现爆满，按概率止步放弃
-    const allCrowded = loads.length > 0 && loads.every(load => load.queueLength > 7);
-    if (allCrowded && this.random() < 0.6) {
-      agent.target = { ...this.layout.exit };
-      agent.state = AgentState.Leaving;
-      this.stats.totalLeft++;
-      return;
-    }
-
     const choice = this.chooseWindowForAgent(agent);
     if (choice.windowIndex < 0) {
-      agent.target = { ...this.layout.exit };
+      this.stats.totalQueueRejections++;
+      this.onStateTransition(agent, agent.state, AgentState.Leaving);
       agent.state = AgentState.Leaving;
       return;
     }
@@ -453,19 +540,11 @@ export class SimulationEngine {
 
     const queue = this.windowQueues[choice.windowIndex];
 
-    // ==========================================
-    // 【修改点】：手机预点单插队逻辑 (Jockeying Priority)
-    // ==========================================
-    if (agent.isMobileOrder) {
-      // 插入到排队队列的【最前面】（索引 0）
-      queue.agents.unshift(agent); 
-      // 走得比平时快 1.5 倍以表现优越感
-      agent.speed *= 1.5; 
-    } else {
-      // 普通人老老实实加到队尾
-      queue.agents.push(agent); 
-    }
-    // ==========================================
+    const firstWalkIn = this.config.pickupPolicy === 'shared-priority' && agent.isMobileOrder
+      ? queue.agents.findIndex((waiting) => !waiting.isMobileOrder)
+      : -1;
+    if (firstWalkIn >= 0) queue.agents.splice(firstWalkIn, 0, agent);
+    else queue.agents.push(agent);
 
     queue.maxQueueLength = Math.max(
       queue.maxQueueLength,
@@ -493,20 +572,8 @@ export class SimulationEngine {
 
         case 'set_duration': {
           const durationKey = effect.payload.duration as string;
-          if (durationKey === 'serviceTime') {
-            agent.stateDuration = samplePositiveNormal(
-              this.random,
-              this.config.serviceTime,
-              this.config.serviceTime * 0.18,
-              0.5,
-            );
-          } else if (durationKey === 'diningTime') {
-            agent.stateDuration = samplePositiveNormal(
-              this.random,
-              this.config.diningTime,
-              this.config.diningTime * 0.2,
-              2,
-            );
+          if (durationKey === 'diningTime') {
+            agent.stateDuration = agent.diningDuration ?? Math.max(2, this.config.diningTime);
           }
           break;
         }
@@ -516,10 +583,7 @@ export class SimulationEngine {
           break;
 
         case 'release_seat':
-          if (agent.assignedSeat >= 0) {
-            const seat = this.layout.seats[agent.assignedSeat];
-            if (seat) seat.occupied = false;
-          }
+          this.releaseSeat(agent);
           break;
 
         default:
@@ -529,25 +593,30 @@ export class SimulationEngine {
   }
 
   private onStateTransition(agent: Agent, fromState: AgentState, toState: AgentState) {
-    if (toState !== AgentState.Leaving) return;
-
-    agent.target = { ...this.layout.exit };
-
-    // 统计逻辑修改
-    if (fromState === AgentState.Queuing) {
-      this.stats.totalLeft++; // 这是排队放弃
-    }
-
-    if (fromState === AgentState.FindingSeat) {
-      // 【修改点】：既然他在找座位时放弃了，也应该计入“放弃离开”总数
-      this.stats.totalLeft++; 
-      this.stats.totalSeatFailures++; // 同时保留这个指标，记录是因为没座才放弃的
-    }
-
-    if (fromState === AgentState.Dining) {
+    if (toState === AgentState.Left && agent.finishedDining) {
       this.stats.totalServed++;
-      this.cycleTimes.push(this.stats.elapsedTime - agent.enteredAtTime);
+      this.totalCycleTime += this.stats.elapsedTime - agent.enteredAtTime;
     }
+
+    if (toState !== AgentState.Leaving) return;
+    agent.target = { ...this.layout.exit };
+    if (fromState === AgentState.Queuing || fromState === AgentState.ChoosingWindow) {
+      this.stats.totalLeft++;
+      this.cohorts[agent.initialIntent].abandoned++;
+    }
+    if (fromState === AgentState.FindingSeat) {
+      this.releaseSeat(agent);
+      this.stats.totalSeatFailures++;
+    }
+    if (fromState === AgentState.Dining) {
+      agent.finishedDining = true;
+    }
+  }
+
+  private releaseSeat(agent: Agent) {
+    const seat = this.layout.seats[agent.assignedSeat];
+    if (seat) seat.occupied = false;
+    agent.assignedSeat = -1;
   }
 
   /** 更新窗口队列状态，处理服务进入、出队和订单完成。 */
@@ -556,39 +625,31 @@ export class SimulationEngine {
       const queue = this.windowQueues[i];
       const win = this.layout.windows[i];
 
+      const serving = queue.serving;
+      if (serving) {
+        const serviceStep = Math.min(dt, serving.stateDuration - serving.stateTimer);
+        queue.busyTime += serviceStep;
+        serving.stateTimer += serviceStep;
+        if (serving.stateDuration - serving.stateTimer <= 1e-9) {
+          this.completePickup(queue, serving);
+        }
+      }
+
       if (!queue.serving && queue.agents.length > 0) {
         const first = queue.agents[0];
         const dx = first.position.x - win.queueStart.x;
         const dz = first.position.z - win.queueStart.z;
-        if (dx * dx + dz * dz < 0.5) {
+        if (dx * dx + dz * dz <= 0.25 * 0.25) {
           queue.agents.shift();
           queue.serving = first;
           first.state = AgentState.Ordering;
           first.stateTimer = 0;
-          const baseDuration = this.sampleWindowServiceDuration(i);
-          first.stateDuration = queue.agents.length > 8 ? baseDuration * 0.5 : baseDuration;
+          first.stateDuration = Math.max(0.5, win.serviceMean + first.serviceVariation * win.serviceStd);
+          first.serviceStartedAtTime = this.stats.elapsedTime;
           first.target = {
             x: win.position.x + 1.5,
             z: win.position.z,
           };
-
-          const waitTime = first.waitStartTime === null
-            ? first.stateTimer
-            : this.stats.elapsedTime - first.waitStartTime;
-          queue.waitTimes.push(waitTime);
-          this.waitTimes.push(waitTime);
-        }
-      }
-
-      if (queue.serving) {
-        queue.busyTime += dt;
-        queue.serving.stateTimer += dt;
-        if (queue.serving.stateTimer >= queue.serving.stateDuration) {
-          queue.serving.state = AgentState.FindingSeat;
-          queue.serving.stateTimer = 0;
-          queue.serving.servedAtTime = this.stats.elapsedTime;
-          queue.servedCount++;
-          queue.serving = null;
         }
       }
 
@@ -599,54 +660,19 @@ export class SimulationEngine {
     }
   }
 
-  // 【新增】：目标 5 - 排队队伍之间的“跳槽”逻辑
-  private trySwapQueue(agent: Agent, dt: number) {
-    // 性能优化：不需要每一帧都算。假设顾客每秒只有 20% 的概率东张西望观察其他队伍
-    if (this.random() > 0.2 * dt) return;
-
-    const currentWinIdx = agent.assignedWindow;
-    if (currentWinIdx < 0) return;
-
-    const currentQueue = this.windowQueues[currentWinIdx];
-    const currentLength = currentQueue.agents.length + (currentQueue.serving ? 1 : 0);
-
-    // 触发条件：自己所在的队列超过 8 人
-    if (currentLength > 8) {
-      const loads = this.getWindowLoads();
-      // 寻找：不是自己当前窗口，且排队人数少于 5 人的候选窗口
-      const validCandidates = loads.filter(l => l.index !== currentWinIdx && l.queueLength < 5);
-
-      if (validCandidates.length > 0) {
-        // 找到符合条件中人最少的一个窗口
-        validCandidates.sort((a, b) => a.queueLength - b.queueLength);
-        const targetWinIdx = validCandidates[0].index;
-
-        // 执行物理跳槽动作！
-        // 1. 从原队列数组中把自己摘掉
-        const idxInOld = currentQueue.agents.indexOf(agent);
-        if (idxInOld >= 0) currentQueue.agents.splice(idxInOld, 1);
-
-        // 2. 加塞到新队列的末尾
-        const newQueue = this.windowQueues[targetWinIdx];
-        newQueue.agents.push(agent);
-
-        // 3. 更新自己的窗口绑定
-        agent.assignedWindow = targetWinIdx;
-        
-        // 注意：我们不需要在这里改坐标，因为下一帧的 updateQueueTarget 会自动计算新队伍的队尾坐标，
-        // 3D 引擎会自动让方块人平滑地从旧队伍走到新队伍！
-      }
-    }
-  }
-
-  private sampleWindowServiceDuration(windowIndex: number): number {
-    const win = this.layout.windows[windowIndex];
-    return samplePositiveNormal(
-      this.random,
-      win?.serviceMean ?? this.config.serviceTime,
-      win?.serviceStd ?? this.config.serviceTime * 0.18,
-      0.5,
-    );
+  private completePickup(queue: WindowQueue, agent: Agent) {
+    const wait = (agent.serviceStartedAtTime ?? this.stats.elapsedTime) - agent.enteredAtTime;
+    const cohort = this.cohorts[agent.initialIntent];
+    cohort.pickedUp++;
+    cohort.waits.push(wait);
+    this.waitTimes.push(wait);
+    this.stats.totalPickedUp++;
+    queue.totalWaitTime += wait;
+    queue.servedCount++;
+    queue.serving = null;
+    agent.state = AgentState.FindingSeat;
+    agent.stateTimer = 0;
+    agent.servedAtTime = this.stats.elapsedTime;
   }
 
   private removeFromQueue(agent: Agent) {
@@ -673,35 +699,49 @@ export class SimulationEngine {
 
   /** 重新计算实时统计指标并生成热力图/热点数据。 */
   private updateStats() {
-    const active = this.agents.filter((agent) => agent.state !== AgentState.Left);
-    this.stats.currentAgents = active.length;
+    let activeCount = 0;
+    let seekingSeat = 0;
+    let diningCount = 0;
+    for (const agent of this.agents) {
+      if (agent.state !== AgentState.Left) activeCount++;
+      if (agent.state === AgentState.FindingSeat && agent.assignedSeat < 0) seekingSeat++;
+      if (agent.state === AgentState.Dining && agent.assignedSeat >= 0) diningCount++;
+    }
+    this.stats.currentAgents = activeCount;
+    this.stats.totalSeekingSeat = seekingSeat;
+    this.stats.pendingPickup = this.stats.totalEntered - this.stats.totalPickedUp - this.stats.totalLeft;
 
     this.stats.queueLengths = this.windowQueues.map(
       (queue) => queue.agents.length + (queue.serving ? 1 : 0),
     );
 
-    const occupied = this.layout.seats.filter((seat) => seat.occupied).length;
     this.stats.seatUtilization = this.layout.seats.length > 0
-      ? occupied / this.layout.seats.length
+      ? diningCount / this.layout.seats.length
       : 0;
     this.stats.seatPeakUtilization = Math.max(
       this.stats.seatPeakUtilization,
       this.stats.seatUtilization,
     );
 
-    this.stats.avgWaitTime = average(this.waitTimes);
-    this.stats.waitTimeP95 = percentile(this.waitTimes, 0.95);
+    if (this.reportedPickupCount !== this.stats.totalPickedUp) {
+      this.stats.avgWaitTime = average(this.waitTimes);
+      this.stats.waitTimeP95 = percentile(this.waitTimes, 0.95);
+      this.reportedPickupCount = this.stats.totalPickedUp;
+    }
+    const walkIn = this.summarizeCohort(this.cohorts.walkIn, this.stats.cohorts.walkIn);
+    const preorder = this.summarizeCohort(this.cohorts.preorder, this.stats.cohorts.preorder);
+    if (walkIn !== this.stats.cohorts.walkIn || preorder !== this.stats.cohorts.preorder) {
+      this.stats.cohorts = { walkIn, preorder };
+    }
     this.stats.abandonRate = this.stats.totalEntered > 0
       ? this.stats.totalLeft / this.stats.totalEntered
       : 0;
-    this.stats.avgCycleTime = average(this.cycleTimes);
+    this.stats.avgCycleTime = this.stats.totalServed > 0
+      ? this.totalCycleTime / this.stats.totalServed
+      : 0;
 
     const elapsedMinutes = Math.max(this.stats.elapsedTime / 60, 1 / 60);
-    const totalWindowServed = this.windowQueues.reduce(
-      (sum, queue) => sum + queue.servedCount,
-      0,
-    );
-    this.stats.throughputPerMinute = totalWindowServed / elapsedMinutes;
+    this.stats.throughputPerMinute = this.stats.totalPickedUp / elapsedMinutes;
 
     this.stats.perWindow = this.windowQueues.map((queue, index) => {
       const win = this.layout.windows[index];
@@ -712,19 +752,50 @@ export class SimulationEngine {
         queueLength: queue.agents.length + (queue.serving ? 1 : 0),
         isServing: queue.serving !== null,
         servedCount: queue.servedCount,
-        avgWaitTime: average(queue.waitTimes),
+        avgWaitTime: queue.servedCount > 0 ? queue.totalWaitTime / queue.servedCount : 0,
         maxQueueLength: queue.maxQueueLength,
         utilization: this.stats.elapsedTime > 0
           ? Math.min(1, queue.busyTime / this.stats.elapsedTime)
           : 0,
         throughputPerMinute: queue.servedCount / elapsedMinutes,
         serviceMean: win.serviceMean,
+        preorderOnly: win.preorderOnly,
       };
     });
 
-    const heatmapCells = this.buildHeatmapCells();
-    this.stats.heatmap = heatmapCells;
-    this.stats.hotspots = this.findHotspots(heatmapCells);
+    if (this.config.pickupPolicy === 'timed-slots') {
+      this.stats.recommendedQueues = this.getWindowLoads()
+        .filter(canJoinWindow)
+        .map((load) => ({
+          index: load.index,
+          name: this.layout.windows[load.index].name,
+          queueLength: load.queueLength,
+          estimatedWait: estimateWindowWait(load),
+        }))
+        .sort((a, b) => a.estimatedWait - b.estimatedWait);
+    }
+
+    if (this.config.collectHeatmap !== false) {
+      const heatmapCells = this.buildHeatmapCells();
+      this.stats.heatmap = heatmapCells;
+      this.stats.hotspots = this.findHotspots(heatmapCells);
+    }
+  }
+
+  private summarizeCohort(observations: CohortObservations, previous: CohortStats): CohortStats {
+    const { arrived, pickedUp, abandoned, waits } = observations;
+    if (arrived === previous.arrived && pickedUp === previous.pickedUp && abandoned === previous.abandoned) {
+      return previous;
+    }
+    const newWaits = pickedUp !== previous.pickedUp;
+    return {
+      arrived,
+      pickedUp,
+      abandoned,
+      pending: arrived - pickedUp - abandoned,
+      avgWaitTime: newWaits ? average(waits) : previous.avgWaitTime,
+      waitTimeP95: newWaits ? percentile(waits, 0.95) : previous.waitTimeP95,
+    };
   }
 
   private buildHeatmapCells(): HeatmapCell[] {

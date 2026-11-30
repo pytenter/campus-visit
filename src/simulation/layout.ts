@@ -17,6 +17,7 @@ export interface ServiceWindow {
   serviceStd: number;
   /** 可选队列容量；超过后 Agent 会考虑换窗口 */
   queueCapacity?: number;
+  preorderOnly?: boolean;
 }
 
 /** 座位 */
@@ -99,16 +100,29 @@ export function createDefaultLayout(windowCount: number, seatCount: number): Can
   };
 }
 
-/** 根据场景预设生成布局，座位占用状态每次重置为 false */
-/** 基于场景预设生成具体布局和座位列表。 */
-// 修改点：增加了第二个可选参数 overrideSeatCount
+function getSeatGrid(scenario: SimulationScenario) {
+  const { cols, start, spacingX, spacingZ } = scenario.seats;
+  // 座椅模型宽 0.8，中心至少离墙半个单位。
+  const wallClearance = 0.5;
+  const maxCols = Math.floor((scenario.layout.width - wallClearance - start.x) / spacingX) + 1;
+  const rows = Math.floor((scenario.layout.depth - wallClearance - start.z) / spacingZ) + 1;
+  return {
+    cols: Math.max(0, Math.min(cols, maxCols)),
+    rows: Math.max(0, rows),
+  };
+}
+
+export function getScenarioSeatCapacity(scenario: SimulationScenario): number {
+  const { cols, rows } = getSeatGrid(scenario);
+  return cols * rows;
+}
+
+/** 基于场景预设生成布局和占用状态为空的座位。 */
 export function createScenarioLayout(scenario: SimulationScenario, overrideSeatCount?: number): CanteenLayout {
   const seats: Seat[] = [];
-  
-  // 修改点：逻辑判断。如果有传入的 overrideSeatCount，就用它的值；否则用场景预设的值
-  const count = overrideSeatCount ?? scenario.seats.count;
-  const { cols, start, spacingX, spacingZ } = scenario.seats;
-
+  const { cols, rows } = getSeatGrid(scenario);
+  const count = Math.min(cols * rows, Math.max(0, Math.floor(overrideSeatCount ?? scenario.seats.count)));
+  const { start, spacingX, spacingZ } = scenario.seats;
   for (let i = 0; i < count; i++) {
     const col = i % cols;
     const row = Math.floor(i / cols);
@@ -121,7 +135,6 @@ export function createScenarioLayout(scenario: SimulationScenario, overrideSeatC
       occupied: false,
     });
   }
-  // ... 后面的 return 逻辑保持不变
   return {
     width: scenario.layout.width,
     depth: scenario.layout.depth,

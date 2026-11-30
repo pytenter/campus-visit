@@ -1,4 +1,5 @@
 import type { ServiceWindow } from './layout';
+import type { CustomerIntent } from './agent';
 
 export interface WindowRuntimeStats {
   id: number;
@@ -12,6 +13,31 @@ export interface WindowRuntimeStats {
   utilization: number;
   throughputPerMinute: number;
   serviceMean: number;
+  preorderOnly?: boolean;
+}
+
+export interface CohortResult {
+  arrived: number;
+  pickedUp: number;
+  abandoned: number;
+  /** 入场到开始窗口服务的秒数，仅完成取餐时记样本。 */
+  waits: readonly number[];
+}
+
+export interface CohortStats {
+  arrived: number;
+  pickedUp: number;
+  abandoned: number;
+  pending: number;
+  avgWaitTime: number;
+  waitTimeP95: number;
+}
+
+export interface QueueRecommendation {
+  index: number;
+  name: string;
+  queueLength: number;
+  estimatedWait: number;
 }
 
 export interface HeatmapCell {
@@ -39,25 +65,32 @@ export interface SimStats {
   totalEntered: number;
   /** 已完成用餐离开的人数 */
   totalServed: number;
-  /** 因不耐烦离开的人数 */
+  /** 在完成取餐前放弃的人数，包括满队拒绝。 */
   totalLeft: number;
+  totalPickedUp: number;
+  totalQueueRejections: number;
+  totalSeekingSeat: number;
+  pendingPickup: number;
+  slotFallbacks: number;
+  cohorts: Record<CustomerIntent, CohortStats>;
+  recommendedQueues: QueueRecommendation[];
   /** 各窗口当前排队人数 */
   queueLengths: number[];
-  /** 座位利用率 (0-1) */
+  /** 实际就餐占用的座位比例 (0-1)，不含走向座位的预约。 */
   seatUtilization: number;
   /** 座位峰值利用率 (0-1) */
   seatPeakUtilization: number;
-  /** 平均等待时间（秒） */
+  /** 完成取餐者入场到开始窗口服务的平均秒数 */
   avgWaitTime: number;
   /** 95 分位等待时间（秒） */
   waitTimeP95: number;
-  /** 因队列过久放弃的比例 (0-1) */
+  /** 在完成取餐前放弃的人数占全部入场者的比例 (0-1) */
   abandonRate: number;
   /** 窗口总吞吐（人/分钟） */
   throughputPerMinute: number;
   /** 因找不到座位直接离开的人数 */
   totalSeatFailures: number;
-  /** 平均从进门到离开的完整周期（秒） */
+  /** 完成就餐者从进门到实际出门的平均秒数 */
   avgCycleTime: number;
   /** 各窗口独立统计 */
   perWindow: WindowRuntimeStats[];
@@ -65,6 +98,10 @@ export interface SimStats {
   heatmap: HeatmapCell[];
   /** 拥堵热点 Top N */
   hotspots: Hotspot[];
+}
+
+function createEmptyCohortStats(): CohortStats {
+  return { arrived: 0, pickedUp: 0, abandoned: 0, pending: 0, avgWaitTime: 0, waitTimeP95: 0 };
 }
 
 /** 创建初始统计对象，用于仿真开始或重置时初始化。 */
@@ -75,6 +112,13 @@ export function createEmptyStats(windowCount: number, windows?: ServiceWindow[])
     totalEntered: 0,
     totalServed: 0,
     totalLeft: 0,
+    totalPickedUp: 0,
+    totalQueueRejections: 0,
+    totalSeekingSeat: 0,
+    pendingPickup: 0,
+    slotFallbacks: 0,
+    cohorts: { walkIn: createEmptyCohortStats(), preorder: createEmptyCohortStats() },
+    recommendedQueues: [],
     queueLengths: new Array(windowCount).fill(0),
     seatUtilization: 0,
     seatPeakUtilization: 0,
@@ -87,7 +131,7 @@ export function createEmptyStats(windowCount: number, windows?: ServiceWindow[])
     perWindow: Array.from({ length: windowCount }, (_, index) => {
       const win = windows?.[index];
       return {
-        id: index,
+        id: win?.id ?? index,
         name: win?.name ?? `${index + 1}号窗口`,
         category: win?.category ?? '常规',
         queueLength: 0,
@@ -98,6 +142,7 @@ export function createEmptyStats(windowCount: number, windows?: ServiceWindow[])
         utilization: 0,
         throughputPerMinute: 0,
         serviceMean: win?.serviceMean ?? 0,
+        preorderOnly: win?.preorderOnly,
       };
     }),
     heatmap: [],
