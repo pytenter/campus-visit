@@ -71,7 +71,13 @@ export interface SimulationScenario {
 }
 
 /** 仿真参数配置 */
+export interface VisitorBatch {
+  atSecond: number;
+  count: number;
+}
+
 export interface SimulationConfig {
+  visitorBatches?: readonly VisitorBatch[];
   /** 场景预设；存在时优先使用其中的布局和窗口服务参数 */
   scenario?: SimulationScenario;
   /** 场景 ID，便于 UI/历史记录识别 */

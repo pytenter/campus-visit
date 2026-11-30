@@ -1,6 +1,6 @@
 import type { CustomerIntent } from './agent';
 import { Agent, AgentState } from './agent';
-import type { SimulationConfig } from './config';
+import type { SimulationConfig, VisitorBatch } from './config';
 import {
   DEFAULT_CONFIG,
   DEFAULT_PREORDER_SHARE,
@@ -80,6 +80,9 @@ export class SimulationEngine {
   private arrivalAccum = 0;
   private running = false;
   private waitTimes: number[] = [];
+  private originalDinerWaits: number[] = [];
+  private visitorBatches: VisitorBatch[] = [];
+  private nextBatch = 0;
   private reportedPickupCount = 0;
   private totalCycleTime = 0;
   private cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
@@ -89,6 +92,7 @@ export class SimulationEngine {
   private heatmapCols = 0;
   private heatmapRows = 0;
   private customerRandom: () => number;
+  private visitorRandom: () => number;
   private movementRandom: () => number;
 
   /** FSM 执行器：负责状态转移条件检查，返回 effects 列表 */
@@ -101,6 +105,8 @@ export class SimulationEngine {
     this.stats = createEmptyStats(this.config.windowCount, this.layout.windows);
     this.windowQueues = this.createWindowQueues();
     this.customerRandom = createSeededRandom(this.config.seed ?? 1);
+    this.visitorRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x85ebca6b);
+    this.resetVisitorBatches();
     this.movementRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x9e3779b9);
     this.resetHeatmap();
 
@@ -120,14 +126,27 @@ export class SimulationEngine {
     this.windowQueues = this.createWindowQueues();
     this.arrivalAccum = 0;
     this.waitTimes = [];
+    this.originalDinerWaits = [];
     this.reportedPickupCount = 0;
     this.totalCycleTime = 0;
     this.cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
     this.currentSlot = -1;
     this.bookedInSlot = 0;
     this.customerRandom = createSeededRandom(this.config.seed ?? 1);
+    this.visitorRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x85ebca6b);
+    this.resetVisitorBatches();
     this.movementRandom = createSeededRandom((this.config.seed ?? 1) ^ 0x9e3779b9);
     this.resetHeatmap();
+  }
+
+  private resetVisitorBatches() {
+    this.visitorBatches = [...(this.config.visitorBatches ?? [])].sort((a, b) => a.atSecond - b.atSecond);
+    this.nextBatch = 0;
+  }
+
+  /** 原有就餐者加入队列到开始服务的 P95；与公平对照的进门到服务口径分开记录。 */
+  get originalDinerWaitP95(): number | null {
+    return this.originalDinerWaits.length ? percentile(this.originalDinerWaits, 0.95) : null;
   }
 
   get isRunning() {
@@ -220,6 +239,11 @@ export class SimulationEngine {
         this.arrivalAccum = Math.max(0, this.arrivalAccum - 1);
         this.spawnAgent(arrivalEnd);
       }
+    }
+
+    while (this.visitorBatches[this.nextBatch]?.atSecond <= this.stats.elapsedTime) {
+      const batch = this.visitorBatches[this.nextBatch++];
+      for (let i = 0; i < batch.count; i++) this.spawnAgent(this.stats.elapsedTime, 'visitor');
     }
 
     for (const agent of this.agents) {
@@ -334,8 +358,9 @@ export class SimulationEngine {
   }
 
   /** 生成新的 Agent，设置初始位置、偏好、耐心和队列容忍度。 */
-  private spawnAgent(enteredAtTime: number) {
-    const random = this.customerRandom;
+  private spawnAgent(enteredAtTime: number, source: Agent['source'] = 'diner') {
+    // 访客采用独立随机流和负 ID，保持各错峰方案中的原有客流样本一致。
+    const random = source === 'diner' ? this.customerRandom : this.visitorRandom;
     const jitter = (random() - 0.5) * 4;
     const spawn = {
       x: this.layout.entrance.x + jitter,
@@ -362,7 +387,8 @@ export class SimulationEngine {
     // 窗口增减改变可选窗口数，但不改变生成后续顾客时的随机数位置。
     const preferenceRandom = createSeededRandom(Math.floor(random() * 0x100000000));
     const agent = new Agent(spawn, this.config.moveSpeed, maxPatience, {
-      id: this.stats.totalEntered,
+      id: source === 'diner' ? this.stats.originalDinersEntered : -(this.stats.visitorsEntered + 1),
+      source,
       windowPreferences: this.createWindowPreferences(preferenceRandom),
       queueTolerance,
       enteredAtTime,
@@ -377,6 +403,8 @@ export class SimulationEngine {
     this.agents.push(agent);
     this.cohorts[intent].arrived++;
     this.stats.totalEntered++;
+    if (source === 'diner') this.stats.originalDinersEntered++;
+    else this.stats.visitorsEntered++;
   }
 
   private bookPickupSlot(agent: Agent) {
@@ -601,8 +629,7 @@ export class SimulationEngine {
     if (toState !== AgentState.Leaving) return;
     agent.target = { ...this.layout.exit };
     if (fromState === AgentState.Queuing || fromState === AgentState.ChoosingWindow) {
-      this.stats.totalLeft++;
-      this.cohorts[agent.initialIntent].abandoned++;
+      this.recordQueueAbandonment(agent);
     }
     if (fromState === AgentState.FindingSeat) {
       this.releaseSeat(agent);
@@ -617,6 +644,12 @@ export class SimulationEngine {
     const seat = this.layout.seats[agent.assignedSeat];
     if (seat) seat.occupied = false;
     agent.assignedSeat = -1;
+  }
+
+  private recordQueueAbandonment(agent: Agent) {
+    this.stats.totalLeft++;
+    this.cohorts[agent.initialIntent].abandoned++;
+    if (agent.source === 'diner') this.stats.originalDinersAbandonedQueue++;
   }
 
   /** 更新窗口队列状态，处理服务进入、出队和订单完成。 */
@@ -646,6 +679,10 @@ export class SimulationEngine {
           first.stateTimer = 0;
           first.stateDuration = Math.max(0.5, win.serviceMean + first.serviceVariation * win.serviceStd);
           first.serviceStartedAtTime = this.stats.elapsedTime;
+          if (first.source === 'diner') {
+            const queueWait = this.stats.elapsedTime - (first.waitStartTime ?? this.stats.elapsedTime);
+            this.originalDinerWaits.push(queueWait);
+          }
           first.target = {
             x: win.position.x + 1.5,
             z: win.position.z,
