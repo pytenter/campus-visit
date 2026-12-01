@@ -2,8 +2,9 @@ import { lazy, Suspense, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { comparePlans, PLAN_LABELS, recommendedPlan } from './plans';
 import type { Plan, VisitGroup } from './plans';
-import { canClaim, readState, STORAGE_KEY, STUDENTS, updateState } from './state';
+import { canClaim, readState, REWARDS, rewardStock, STORAGE_KEY, studentBalance, STUDENTS, updateState } from './state';
 import type { Action, Student, Task, Visit, VisitState, VisitStatus } from './state';
+import { VisitorNotice } from './VisitorNotice';
 import './visit.css';
 
 const ROLES = ['访客端', '管理端', '学生端'] as const;
@@ -48,10 +49,12 @@ function RatingForm({ task, dispatch }: { task: Task; dispatch: Dispatch }) {
 }
 
 function Visitor({ state, dispatch }: { state: VisitState; dispatch: Dispatch }) {
-  function book(event: FormEvent<HTMLFormElement>) {
+  const [draft, setDraft] = useState<Extract<Action, { type: 'book' }>>();
+  function prepareBooking(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (draft) return;
     const fields = new FormData(event.currentTarget);
-    dispatch({ type: 'book', id: crypto.randomUUID(), name: String(fields.get('name')),
+    setDraft({ type: 'book', id: crypto.randomUUID(), name: String(fields.get('name')),
       count: Number(fields.get('count')), date: String(fields.get('date')) });
   }
   const today = new Intl.DateTimeFormat('sv-SE', {
@@ -60,13 +63,18 @@ function Visitor({ state, dispatch }: { state: VisitState; dispatch: Dispatch })
   return <>
     <section className="visit-card booking">
       <h2>提交参观预约</h2><p className="route">{ROUTE}</p>
-      <form className="booking-form" onSubmit={book}>
-        <label>团名<input name="name" required maxLength={60} placeholder="输入参观团名称" /></label>
+      <form className="booking-form" onSubmit={prepareBooking}>
+        <label>团名<input name="name" required pattern=".*\S.*" maxLength={60} placeholder="输入参观团名称" /></label>
         <label>人数<input name="count" type="number" min="2" max="60" step="1" required defaultValue="60" /></label>
         <label>意向场次<input name="date" aria-label="意向场次" type="date" required defaultValue={today} /><small>每日午间场</small></label>
         <button type="submit">提交预约</button>
       </form>
     </section>
+    {draft && <VisitorNotice onCancel={() => setDraft(undefined)} onConfirm={() => {
+      if (!dispatch(draft)) return false;
+      setDraft(undefined);
+      return true;
+    }} />}
     <section className="visit-stack"><h2>我的预约</h2>
       {state.visits.length === 0 && <p className="empty">提交预约后，可在这里查看安排。</p>}
       {[...state.visits].reverse().map((visit) => <VisitCard key={visit.id} visit={visit} visitor>
@@ -151,9 +159,10 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
 
 function TaskSettlement({ task, state, dispatch }: { task: Task; state: VisitState; dispatch: Dispatch }) {
   const rating = state.ratings.find((item) => item.taskId === task.id);
+  const credit = state.credits.find((item) => item.taskId === task.id);
   return <>
     <p className="rating">{rating ? `访客评分 · ${rating.stars} 星${rating.comment ? ` · ${rating.comment}` : ''}` : '访客尚未评分'}</p>
-    {task.minutes !== undefined ? <p>已核销 · {task.minutes} 分钟</p> : <form className="inline-form" onSubmit={(event) => {
+    {task.minutes !== undefined ? <p>已核销 · {task.minutes} 分钟{credit && ` · 到账 ${credit.points} 分`}</p> : <form className="inline-form" onSubmit={(event) => {
       event.preventDefault();
       const fields = new FormData(event.currentTarget);
       dispatch({ type: 'settle', taskId: task.id, minutes: Number(fields.get('minutes')), at: new Date().toISOString() });
@@ -181,43 +190,116 @@ function AdminVisit({ visit, state, dispatch }: { visit: Visit; state: VisitStat
   </VisitCard>;
 }
 
-function StudentPage({ state, student, setStudent, dispatch }: {
-  state: VisitState; student: Student; setStudent: (student: Student) => void; dispatch: Dispatch;
+function StudentPage({ state, student, dispatch }: {
+  state: VisitState; student: Student; dispatch: Dispatch;
 }) {
+  const [selection, setSelection] = useState<{ id: string; reward: typeof REWARDS[number] }>();
   const available = state.tasks.filter((task) => !task.student);
   const mine = state.tasks.filter((task) => task.student === student);
-  const credits = state.credits.filter((credit) => credit.student === student);
   const session = (task: Task) => state.visits.find((visit) => visit.id === task.visitId);
+  const serviceMinutes = mine.reduce((total, task) => total + (task.minutes ?? 0), 0);
+  const hours = Math.floor(serviceMinutes / 60);
+  const minutes = serviceMinutes % 60;
+  const balance = studentBalance(state, student);
+  const credits = state.credits.filter((credit) => credit.student === student);
+  const redemptions = state.redemptions.filter((item) => item.student === student);
+  const ledger = [
+    ...credits.map((credit) => {
+      const task = state.tasks.find((item) => item.id === credit.taskId);
+      const visit = state.visits.find((item) => item.id === task?.visitId);
+      const title = task ? `${visit?.name ?? '导览任务'} · 第 ${task.number} 组` : '导览任务';
+      const rating = credit.starsAtSettlement === undefined ? '历史结算'
+        : credit.starsAtSettlement === null ? '核销时未评分' : `核销时 ${credit.starsAtSettlement} 星`;
+      const detail = task ? `${task.minutes} 分钟 · ${task.count} 人 · ${rating}` : rating;
+      return { id: `credit-${credit.taskId}`, title, detail, at: credit.at, points: credit.points };
+    }),
+    ...redemptions.map((item) => ({ id: `redeem-${item.id}`, title: item.rewardName, detail: '积分兑换', at: item.at, points: -item.cost })),
+  ].sort((first, second) => second.at.localeCompare(first.at));
+
+  const creditRow = (entry: typeof ledger[number]) => <div className="credit" key={entry.id}>
+    <div><strong>{entry.title}</strong><small>{entry.detail}</small></div>
+    <span className={entry.points < 0 ? 'credit-cost' : 'credit-earning'}>
+      {entry.points < 0 ? `−${Math.abs(entry.points)}` : `+${entry.points}`} 分
+    </span>
+    <time dateTime={entry.at}>{new Date(entry.at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}</time>
+  </div>;
+
+  function redeem() {
+    if (selection && dispatch({ type: 'redeem', student, id: selection.id, rewardId: selection.reward.id, at: new Date().toISOString() })) {
+      setSelection(undefined);
+    }
+  }
+
   return <>
-    <section className="visit-card identity"><label>当前学生<select value={student} onChange={(event) => setStudent(event.target.value as Student)}>
-      {STUDENTS.map((item) => <option key={item}>{item}</option>)}
-    </select></label></section>
-    <section className="visit-stack"><h2>可认领任务</h2>
-      {available.length === 0 && <p className="empty">当前没有待认领任务。</p>}
+    <div className="student-metrics">
+      <div className="visit-card student-metric" role="group" aria-labelledby="points-heading">
+        <h2 id="points-heading"><span className="metric-icon metric-coin" aria-hidden="true" />积分余额</h2>
+        <p className="metric-value" aria-live="polite"><span><strong>{balance}</strong> 分</span></p>
+      </div>
+      <div className="visit-card student-metric" role="group" aria-labelledby="service-heading">
+        <h2 id="service-heading"><span className="metric-icon metric-clock" aria-hidden="true" />累计服务时长</h2>
+        <p className="metric-value" aria-live="polite">
+          {hours > 0 && <span><strong>{hours}</strong> 小时</span>}
+          {(minutes > 0 || hours === 0) && <> <span><strong>{minutes}</strong> 分钟</span></>}
+        </p>
+      </div>
+    </div>
+    <section className="visit-stack student-section"><h2>可认领任务</h2>
+      {available.length === 0 && <p className="empty student-empty">当前没有待认领任务。</p>}
       {available.map((task) => <article className="visit-card" key={task.id}>
         <h3>{session(task)?.name} · {session(task)?.date}</h3><GroupSummary group={task} />
         <button type="button" disabled={!canClaim(state, task, student)} onClick={() => dispatch({ type: 'claim', taskId: task.id, student })}>认领第 {task.number} 组</button>
         {!canClaim(state, task, student) && <small className="form-hint">每名学生在同一场次可认领一组。</small>}
       </article>)}
     </section>
-    <section className="visit-stack"><h2>我的任务</h2>
-      {mine.length === 0 && <p className="empty">你还没有认领讲解任务。</p>}
+    <section className="visit-stack student-section"><h2>我的任务</h2>
+      {mine.length === 0 && <p className="empty student-empty">你还没有认领讲解任务。</p>}
       {mine.map((task) => <article className="visit-card" key={task.id}><h3>{session(task)?.name} · {session(task)?.date}</h3>
         <GroupSummary group={task} /><p>{task.minutes === undefined ? '已认领' : `已核销 · ${task.minutes} 分钟`}</p>
       </article>)}
     </section>
-    <section className="visit-card points"><h2>积分余额</h2>
-      <p className="balance"><strong>{credits.reduce((total, credit) => total + credit.points, 0)}</strong> 分</p>
-      <h3>到账记录</h3>
-      {credits.length === 0 && <p>暂无到账记录，每满 30 分钟得 1 分。</p>}
-      {credits.map((credit) => {
-        const task = mine.find((item) => item.id === credit.taskId);
-        return <div className="credit" key={credit.taskId}>
-          {task && <span>{session(task)?.name} · 第 {task.number} 组 · {task.minutes} 分钟</span>}
-          <time dateTime={credit.at}>{new Date(credit.at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}</time>
-          <strong>+{credit.points} 分</strong>
-        </div>;
-      })}
+    <section className="visit-stack student-section" aria-labelledby="rewards-heading">
+        <h2 id="rewards-heading">积分兑换</h2>
+        {selection && <div className="visit-card reward-confirmation visit-stack" role="group" aria-label="确认兑换信息">
+          <p>花费 <strong>{selection.reward.cost} 分</strong>兑换「{selection.reward.name}」，兑换后剩余 {balance - selection.reward.cost} 分。</p>
+          <div className="inline-form">
+            <button type="button" onClick={redeem}>确认兑换</button>
+            <button className="secondary-button" type="button" onClick={() => setSelection(undefined)}>取消</button>
+          </div>
+        </div>}
+        <div className="reward-grid">
+          {REWARDS.map((reward) => {
+            const stock = rewardStock(state, reward);
+            return <article className="visit-card reward" key={reward.id}>
+              <h3>{reward.name}</h3>
+              <div className="reward-price"><strong>{reward.cost}<small> 分</small></strong><span>剩余 {stock} 份</span></div>
+              <progress aria-label={`${reward.name}兑换进度`} value={Math.min(balance, reward.cost)} max={reward.cost} />
+              <button type="button" aria-label={`兑换${reward.name}`} disabled={stock === 0 || balance < reward.cost}
+                onClick={() => setSelection({ id: crypto.randomUUID(), reward })}>
+                {stock === 0 ? '已兑完' : balance < reward.cost ? `还差 ${reward.cost - balance} 分` : '兑换'}
+              </button>
+            </article>;
+          })}
+        </div>
+    </section>
+    <section className="visit-stack student-section" aria-labelledby="redemptions-heading">
+      <h2 id="redemptions-heading">我的兑换</h2>
+      {redemptions.length === 0 ? <p className="empty student-empty">暂无兑换记录。</p> : <div className="student-records">
+        {[...redemptions].reverse().map((item) => <div className="credit redemption" key={item.id}>
+          <strong>{item.rewardName} · 已扣 {item.cost} 分</strong>
+          <span>演示凭证 <code>{item.id}</code></span>
+        </div>)}
+      </div>}
+    </section>
+    <section className="visit-stack student-section" aria-labelledby="ledger-heading">
+      <h2 id="ledger-heading">积分流水</h2>
+      {ledger.length === 0 ? <p className="empty student-empty">暂无积分流水。</p> : <div className="visit-card ledger-records">
+        {ledger.slice(0, 5).map(creditRow)}
+        {ledger.length > 5 && <details className="older-credits">
+          <summary>查看更早的 {ledger.length - 5} 条记录</summary>
+          {ledger.slice(5).map(creditRow)}
+        </details>}
+      </div>}
     </section>
   </>;
 }
@@ -257,6 +339,11 @@ function VisitWorkspace() {
     <main className="visit-main">
       <div className="page-heading"><h1>{{ 访客端: '校园参观预约', 管理端: '接待安排', 学生端: '志愿导览任务' }[role]}</h1>
         {role === '管理端' && <a className="simulation-link" href="?view=simulation">明湖餐厅 3D 仿真 ↗</a>}
+        {role === '学生端' && <label className="student-selector">当前学生
+          <select value={student} onChange={(event) => setStudent(event.target.value as Student)}>
+            {STUDENTS.map((item) => <option key={item}>{item}</option>)}
+          </select>
+        </label>}
       </div>
       {message && <p className="form-alert" role="alert">{message}</p>}
       {role === '访客端' && <Visitor state={state} dispatch={dispatch} />}
@@ -270,7 +357,7 @@ function VisitWorkspace() {
           {[...scheduled].reverse().map((visit) => <AdminVisit key={visit.id} visit={visit} state={state} dispatch={dispatch} />)}
         </section>
       </>}
-      {role === '学生端' && <StudentPage state={state} student={student} setStudent={setStudent} dispatch={dispatch} />}
+      {role === '学生端' && <StudentPage key={student} state={state} student={student} dispatch={dispatch} />}
     </main>
   </div>;
 }

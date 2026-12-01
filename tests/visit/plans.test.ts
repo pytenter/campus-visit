@@ -32,7 +32,7 @@ it('splits an odd group with the extra visitor in the first batch and publishes 
   expect(split.groups.map((group) => group.count)).toEqual([16, 15]);
   const state: VisitState = {
     visits: [{ id: 'test', name: '验收团', count: 31, date: '2026-11-30', status: 'pending' }],
-    tasks: [], ratings: [], credits: [],
+    tasks: [], ratings: [], credits: [], redemptions: [],
   };
   const published = updateState(state, { type: 'publish', visitId: 'test', plan: single.id, groups: single.groups });
   expect(published.tasks).toHaveLength(1);

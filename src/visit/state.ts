@@ -1,7 +1,14 @@
 import type { PlanId, VisitGroup } from './plans';
 
 export const STUDENTS = ['学生 A', '学生 B'] as const;
+export const REWARDS = [
+  { id: 'table-tennis', name: '乒乓球台 1 小时', cost: 90, stock: 10 },
+  { id: 'badminton', name: '羽毛球场 1 小时', cost: 100, stock: 10 },
+  { id: 'museum', name: '博物馆单人票', cost: 120, stock: 10 },
+  { id: 'park', name: '公园单人票', cost: 135, stock: 10 },
+] as const;
 export type Student = typeof STUDENTS[number];
+type Reward = typeof REWARDS[number];
 export type VisitStatus = 'pending' | 'recruiting' | 'confirmed' | 'ended';
 
 export interface Visit {
@@ -31,6 +38,16 @@ interface Credit {
   student: Student;
   points: number;
   at: string;
+  starsAtSettlement?: number | null;
+}
+
+interface Redemption {
+  id: string;
+  student: Student;
+  rewardId: Reward['id'];
+  rewardName: string;
+  cost: number;
+  at: string;
 }
 
 export interface VisitState {
@@ -38,13 +55,16 @@ export interface VisitState {
   tasks: Task[];
   ratings: Rating[];
   credits: Credit[];
+  redemptions: Redemption[];
 }
 
 export const STORAGE_KEY = 'campus-visit:v1';
 
 export function readState(): VisitState {
   const saved = window.localStorage.getItem(STORAGE_KEY);
-  return saved ? JSON.parse(saved) as VisitState : { visits: [], tasks: [], ratings: [], credits: [] };
+  if (!saved) return { visits: [], tasks: [], ratings: [], credits: [], redemptions: [] };
+  const state = JSON.parse(saved) as Omit<VisitState, 'redemptions'> & Partial<Pick<VisitState, 'redemptions'>>;
+  return { ...state, redemptions: state.redemptions ?? [] };
 }
 
 export type Action =
@@ -53,7 +73,18 @@ export type Action =
   | { type: 'claim'; taskId: string; student: Student }
   | { type: 'confirm' | 'end'; visitId: string }
   | { type: 'rate'; taskId: string; stars: number; comment: string }
-  | { type: 'settle'; taskId: string; minutes: number; at: string };
+  | { type: 'settle'; taskId: string; minutes: number; at: string }
+  | { type: 'redeem'; id: string; student: Student; rewardId: Reward['id']; at: string };
+
+export function studentBalance(state: VisitState, student: Student) {
+  const earned = state.credits.reduce((total, credit) => credit.student === student ? total + credit.points : total, 0);
+  const spent = state.redemptions.reduce((total, item) => item.student === student ? total + item.cost : total, 0);
+  return earned - spent;
+}
+
+export function rewardStock(state: VisitState, reward: Reward) {
+  return Math.max(0, reward.stock - state.redemptions.filter((item) => item.rewardId === reward.id).length);
+}
 
 export function canClaim(state: VisitState, task: Task, student: Student) {
   return !task.student
@@ -62,6 +93,16 @@ export function canClaim(state: VisitState, task: Task, student: Student) {
 }
 
 export function updateState(state: VisitState, action: Action): VisitState {
+  if (action.type === 'redeem') {
+    const reward = REWARDS.find((item) => item.id === action.rewardId);
+    if (!reward || !STUDENTS.includes(action.student) || !action.id
+      || state.redemptions.some((item) => item.id === action.id)
+      || rewardStock(state, reward) === 0 || studentBalance(state, action.student) < reward.cost) return state;
+    return { ...state, redemptions: [...state.redemptions, {
+      id: action.id, student: action.student, rewardId: reward.id, rewardName: reward.name, cost: reward.cost, at: action.at,
+    }] };
+  }
+
   if (action.type === 'book') {
     const { id, name, count, date } = action;
     if (!name.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(date)
@@ -121,11 +162,15 @@ export function updateState(state: VisitState, action: Action): VisitState {
   }
   if (!Number.isSafeInteger(action.minutes) || action.minutes < 1 || task.minutes !== undefined
     || state.credits.some((credit) => credit.taskId === task.id)) return state;
+  const starsAtSettlement = state.ratings.find((rating) => rating.taskId === task.id)?.stars ?? null;
+  // The coefficient is expressed in tenths to keep rounding at half points consistent.
+  const coefficientTenths = starsAtSettlement === null ? 10 : starsAtSettlement + 7;
+  const points = Math.round((action.minutes + task.count) * coefficientTenths / 20);
   return {
     ...state,
     tasks: setTask({ minutes: action.minutes }),
     credits: [...state.credits, {
-      taskId: task.id, student: task.student, points: Math.floor(action.minutes / 30), at: action.at,
+      taskId: task.id, student: task.student, points, at: action.at, starsAtSettlement,
     }],
   };
 }
