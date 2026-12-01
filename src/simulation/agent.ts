@@ -28,12 +28,17 @@ export interface Vec2 {
   z: number;
 }
 
+export type CustomerIntent = 'walkIn' | 'preorder';
+
 export interface AgentOptions {
   id?: number;
   source?: 'diner' | 'visitor';
   windowPreferences?: number[];
   queueTolerance?: number;
   enteredAtTime?: number;
+  initialIntent?: CustomerIntent;
+  serviceVariation?: number;
+  diningDuration?: number;
 }
 
 let nextId = 0;
@@ -53,9 +58,14 @@ export class Agent {
   queueTolerance: number;
   fallbackLevel: number = 0;
   waitStartTime: number | null = null;
+  serviceStartedAtTime: number | null = null;
   servedAtTime: number | null = null;
   enteredAtTime: number = 0;
-  isMobileOrder: boolean = false;
+  readonly initialIntent: CustomerIntent;
+  readonly serviceVariation: number;
+  readonly diningDuration?: number;
+  isMobileOrder: boolean;
+  finishedDining = false;
   /** 是否为“网红打卡/羊群效应”从众顾客（生成时确定，影响窗口选择） */
   isTrendFollower: boolean = false;
 
@@ -75,6 +85,10 @@ export class Agent {
     this.windowPreferences = options.windowPreferences ?? [];
     this.queueTolerance = options.queueTolerance ?? 5;
     this.enteredAtTime = options.enteredAtTime ?? 0;
+    this.initialIntent = options.initialIntent ?? 'walkIn';
+    this.isMobileOrder = this.initialIntent === 'preorder';
+    this.serviceVariation = options.serviceVariation ?? 0;
+    this.diningDuration = options.diningDuration;
   }
 
   /** 朝 target 移动，到达返回 true */

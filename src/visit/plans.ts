@@ -44,8 +44,9 @@ async function runPlan(id: PlanId, sizes: number[]): Promise<Plan> {
   }));
   const engine = new SimulationEngine({
     ...createScenarioConfig(minghuLunchPeak),
+    collectHeatmap: false,
     visitorBatches: groups.map((group, index) => ({ atSecond: ARRIVALS[index].atSecond, count: group.count })),
-  }, false);
+  });
   engine.start();
   for (let from = 0; from < DURATION_SECONDS; from += CHUNK_SECONDS) {
     // Yield before each block so controls and status updates can paint.
@@ -74,4 +75,3 @@ export function recommendedPlan(plans: Plan[]): PlanId | undefined {
   if (first.p95 < second.p95 && first.abandonRate <= second.abandonRate) return first.id;
   if (second.p95 < first.p95 && second.abandonRate <= first.abandonRate) return second.id;
 }
-

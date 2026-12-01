@@ -1,17 +1,21 @@
-import type { CSSProperties } from 'react';
-import type { SimulationScenario } from '../simulation/config';
+import type { PickupPolicy, SimulationScenario } from '../simulation/config';
+import { PICKUP_POLICIES } from '../simulation/experiment';
 import type { CameraViewMode } from '../scene/cameraViews';
 
 interface ControlPanelProps {
   scenarios: readonly SimulationScenario[];
   scenarioId: string;
+  policy: PickupPolicy;
   extraWindowCount: number;
   showHeatmap: boolean;
   isRunning: boolean;
   speed: number;
   activeView: CameraViewMode;
   demoActive: boolean;
+  seatCount: number;
+  seatLimit: number;
   onScenarioChange: (scenarioId: string) => void;
+  onPolicyChange: (policy: PickupPolicy) => void;
   onExtraWindowChange: (count: number) => void;
   onHeatmapToggle: (visible: boolean) => void;
   onStart: () => void;
@@ -20,30 +24,32 @@ interface ControlPanelProps {
   onSpeedChange: (speed: number) => void;
   onViewChange: (view: CameraViewMode) => void;
   onDemoToggle: () => void;
-  seatCount: number; // 增加：当前座位数量
-  onSeatCountChange: (count: number) => void; // 增加：修改座位的回调
+  onSeatCountChange: (count: number) => void;
 }
 
 const speedOptions = [1, 2, 4, 8];
 const viewOptions: { id: CameraViewMode; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'queue', label: 'Window Queue' },
-  { id: 'seating', label: 'Seating Area' },
-  { id: 'entrance', label: 'Entrance Flow' },
-  { id: 'cruise', label: 'Cruise View' },
+  { id: 'overview', label: '总览' },
+  { id: 'queue', label: '窗口' },
+  { id: 'seating', label: '座区' },
+  { id: 'entrance', label: '入口' },
+  { id: 'cruise', label: '巡航' },
 ];
 
-/** 仿真控制面板：场景选择、速度控制、视角切换与 Demo 开关。 */
 export function ControlPanel({
   scenarios,
   scenarioId,
+  policy,
   extraWindowCount,
   showHeatmap,
   isRunning,
   speed,
   activeView,
   demoActive,
+  seatCount,
+  seatLimit,
   onScenarioChange,
+  onPolicyChange,
   onExtraWindowChange,
   onHeatmapToggle,
   onStart,
@@ -52,329 +58,131 @@ export function ControlPanel({
   onSpeedChange,
   onViewChange,
   onDemoToggle,
-  seatCount,
   onSeatCountChange,
 }: ControlPanelProps) {
-  return (
-    <aside style={panelStyle}>
-      <div style={eyebrowStyle}>Beijing Jiaotong University</div>
-      <h1 style={titleStyle}>明湖餐厅就餐仿真</h1>
+  const currentPolicy = PICKUP_POLICIES.find((item) => item.id === policy);
+  const baseWindowCount = scenarios.find((scenario) => scenario.id === scenarioId)?.windows.length ?? 6;
 
-      <section style={sectionStyle}>
-        <div style={sectionTitleStyle}>场景</div>
-        <div style={segmentStyle}>
-          {scenarios.map((scenario) => (
+  return (
+    <section className="sim-card sim-control" aria-labelledby="sim-control-title">
+      <div className="sim-card__header">
+        <h2 id="sim-control-title">3D 推演</h2>
+        <span className="sim-run-state" data-running={isRunning}>
+          {isRunning ? '运行中' : '未运行'}
+        </span>
+      </div>
+
+      <fieldset className="sim-control__group">
+        <legend>取餐方案</legend>
+        <div className="sim-policy-picker">
+          {PICKUP_POLICIES.map((item, index) => (
             <button
-              key={scenario.id}
+              key={item.id}
               type="button"
-              onClick={() => onScenarioChange(scenario.id)}
-              style={{
-                ...segmentButtonStyle,
-                ...(scenario.id === scenarioId ? activeSegmentStyle : null),
-              }}
+              className="sim-button sim-policy-button"
+              onClick={() => onPolicyChange(item.id)}
+              aria-pressed={item.id === policy}
             >
-              {scenario.period === 'lunch' ? '午高峰' : '晚高峰'}
+              <span className="sim-policy-code">{String.fromCharCode(65 + index)}</span>
+              <span>{item.title}</span>
             </button>
           ))}
         </div>
-      </section>
+        <p className="sim-policy-description">{currentPolicy?.description}</p>
+      </fieldset>
 
-      <section style={sectionStyle}>
-        <div style={sectionTitleStyle}>演示控制</div>
-        <div style={buttonRowStyle}>
-          <button
-            type="button"
-            onClick={isRunning ? onPause : onStart}
-            style={{ ...primaryButtonStyle, background: isRunning ? '#E8874D' : '#4C9A72' }}
-          >
-            {isRunning ? '暂停' : '开始'}
-          </button>
-          <button type="button" onClick={onReset} style={secondaryButtonStyle}>
-            重置
-          </button>
-        </div>
-        <button
-          type="button"
-          onClick={onDemoToggle}
-          style={{
-            ...demoButtonStyle,
-            ...(demoActive ? activeDemoButtonStyle : null),
-          }}
-        >
-          {demoActive ? 'Exit Demo Mode' : 'Demo Mode'}
+      <div className="sim-control__settings">
+        <fieldset className="sim-control__group">
+          <legend>食堂时段</legend>
+          <div className="sim-segment">
+            {scenarios.map((scenario) => (
+              <button
+                key={scenario.id}
+                type="button"
+                className="sim-button"
+                onClick={() => onScenarioChange(scenario.id)}
+                aria-pressed={scenario.id === scenarioId}
+              >
+                {scenario.period === 'lunch' ? '午高峰' : '晚高峰'}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+        <label className="sim-select-field">
+          仿真倍速
+          <select value={speed} onChange={(event) => onSpeedChange(Number(event.target.value))}>
+            {speedOptions.map((option) => (
+              <option key={option} value={option}>{option}×</option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="sim-control__actions">
+        <button type="button" className="sim-button sim-button--primary" onClick={isRunning ? onPause : onStart}>
+          {isRunning ? '暂停' : '开始'}
         </button>
-      </section>
+        <button type="button" className="sim-button" onClick={onReset}>重置</button>
+        <button type="button" className="sim-button" onClick={onDemoToggle} aria-pressed={demoActive}>
+          {demoActive ? '退出导览' : '自动导览'}
+        </button>
+      </div>
 
-      <section style={sectionStyle}>
-        <div style={sectionTitleStyle}>Camera View</div>
-        <div style={viewGridStyle}>
+      <fieldset className="sim-control__group">
+        <legend>观察视角</legend>
+        <div className="sim-segment sim-segment--views">
           {viewOptions.map((option) => (
             <button
               key={option.id}
               type="button"
+              className="sim-button"
               onClick={() => onViewChange(option.id)}
-              style={{
-                ...viewButtonStyle,
-                ...(activeView === option.id ? activeViewButtonStyle : null),
-              }}
+              aria-pressed={activeView === option.id}
             >
               {option.label}
             </button>
           ))}
         </div>
-      </section>
+      </fieldset>
 
-      <section style={sectionStyle}>
-        <label style={labelStyle} htmlFor="speed-control">
-          仿真速度
-        </label>
-        <select
-          id="speed-control"
-          value={speed}
-          onChange={(event) => onSpeedChange(Number(event.target.value))}
-          style={selectStyle}
-        >
-          {speedOptions.map((option) => (
-            <option key={option} value={option}>
-              {option}x
-            </option>
-          ))}
-        </select>
-      </section>
-
-      <section style={sectionStyle}>
-        <label style={labelStyle} htmlFor="window-plan">
-          窗口增设方案
-        </label>
-        <select
-          id="window-plan"
-          value={extraWindowCount}
-          onChange={(event) => onExtraWindowChange(Number(event.target.value))}
-          style={selectStyle}
-        >
-          <option value={0}>维持 6 个窗口</option>
-          <option value={1}>增设 1 个快取窗口</option>
-          <option value={2}>增设 2 个快取窗口</option>
-        </select>
-      </section>
-
-      <section style={{ ...sectionStyle, marginBottom: 0 }}>
-        <label style={toggleStyle}>
+      <div className="sim-control__footer">
+        <label className="sim-toggle">
           <input
             type="checkbox"
             checked={showHeatmap}
             onChange={(event) => onHeatmapToggle(event.target.checked)}
           />
-          <span>显示拥堵热力层</span>
+          <span>拥堵热力图</span>
         </label>
-      </section>
-
-      {/* 【新增折叠面板区块】 */}
-      <section style={{ ...sectionStyle, marginTop: 16 }}>
-        <details style={detailsStyle}>
-          <summary style={summaryStyle}>⚙️ 高级参数设定 (Advanced)</summary>
-          
-          <div style={advancedPanelStyle}>
-            <label style={labelStyle} htmlFor="seat-count">
-              餐桌总数量: {seatCount}
+        <details className="sim-details sim-control__advanced">
+          <summary>窗口与座位</summary>
+          <div className="sim-control__advanced-fields">
+            <label className="sim-select-field">
+              窗口数量
+              <select value={extraWindowCount} onChange={(event) => onExtraWindowChange(Number(event.target.value))}>
+                {[0, 1, 2].map((count) => (
+                  <option key={count} value={count}>
+                    {count === 0 ? `维持 ${baseWindowCount} 窗` : `增设 ${count} 窗（共 ${baseWindowCount + count} 窗）`}
+                  </option>
+                ))}
+              </select>
             </label>
-            {/* 滑动条控制桌子数量 */}
-            <input 
-              id="seat-count"
-              type="range" 
-              min="20" 
-              max="120" 
-              step="4"
-              value={seatCount}
-              onChange={(e) => onSeatCountChange(Number(e.target.value))}
-              style={{ width: '100%' }}
-            />
+            <label className="sim-select-field" htmlFor="seat-count">
+              <span>座位数量 <strong>{seatCount}</strong></span>
+              <input
+                id="seat-count"
+                type="range"
+                min={20}
+                max={seatLimit}
+                step={1}
+                value={seatCount}
+                onChange={(event) => onSeatCountChange(Number(event.target.value))}
+              />
+            </label>
+            <p className="sim-muted">一次对照中的三组方案使用同一套窗口与座位配置。</p>
           </div>
-          
         </details>
-      </section>
-    </aside>
+      </div>
+    </section>
   );
 }
-
-const panelStyle: CSSProperties = {
-  position: 'absolute',
-  top: 18,
-  right: 18,
-  zIndex: 10,
-  width: 308,
-  color: '#F8FAF5',
-  background: 'linear-gradient(180deg, rgba(20, 31, 36, 0.86), rgba(11, 17, 21, 0.82))',
-  border: '1px solid rgba(157, 216, 199, 0.18)',
-  borderRadius: 8,
-  padding: '16px',
-  fontFamily: 'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
-  boxShadow: '0 22px 70px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255,255,255,0.05)',
-  backdropFilter: 'blur(16px)',
-  pointerEvents: 'auto',
-};
-
-const eyebrowStyle: CSSProperties = {
-  color: '#9DD8C7',
-  fontSize: 11,
-  textTransform: 'uppercase',
-  letterSpacing: 0,
-  marginBottom: 4,
-};
-
-const titleStyle: CSSProperties = {
-  fontSize: 22,
-  lineHeight: 1.15,
-  margin: '0 0 16px',
-  fontWeight: 760,
-};
-
-const sectionStyle: CSSProperties = {
-  marginBottom: 15,
-};
-
-const sectionTitleStyle: CSSProperties = {
-  fontSize: 12,
-  color: '#B9C4BF',
-  marginBottom: 8,
-};
-
-const segmentStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: '1fr 1fr',
-  gap: 6,
-};
-
-const segmentButtonStyle: CSSProperties = {
-  height: 36,
-  border: '1px solid rgba(255, 255, 255, 0.14)',
-  borderRadius: 6,
-  background: 'rgba(255, 255, 255, 0.06)',
-  color: '#D7E1DD',
-  cursor: 'pointer',
-  fontSize: 13,
-};
-
-const activeSegmentStyle: CSSProperties = {
-  background: 'linear-gradient(180deg, #D9F2DE, #A9E2C4)',
-  color: '#13251B',
-  border: '1px solid #D9F2DE',
-  fontWeight: 700,
-};
-
-const buttonRowStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: '1fr 1fr',
-  gap: 8,
-};
-
-const primaryButtonStyle: CSSProperties = {
-  height: 38,
-  border: 0,
-  borderRadius: 6,
-  color: '#FFFFFF',
-  cursor: 'pointer',
-  fontWeight: 700,
-  fontSize: 14,
-};
-
-const secondaryButtonStyle: CSSProperties = {
-  height: 38,
-  border: '1px solid rgba(255, 255, 255, 0.16)',
-  borderRadius: 6,
-  background: 'rgba(255, 255, 255, 0.08)',
-  color: '#FFFFFF',
-  cursor: 'pointer',
-  fontWeight: 700,
-  fontSize: 14,
-};
-
-const demoButtonStyle: CSSProperties = {
-  width: '100%',
-  height: 38,
-  marginTop: 8,
-  border: '1px solid rgba(114, 184, 255, 0.28)',
-  borderRadius: 6,
-  background: 'rgba(72, 134, 203, 0.16)',
-  color: '#D9ECFF',
-  cursor: 'pointer',
-  fontWeight: 760,
-  fontSize: 13,
-};
-
-const activeDemoButtonStyle: CSSProperties = {
-  background: 'linear-gradient(180deg, #72B8FF, #3E82C6)',
-  color: '#061018',
-  border: '1px solid #A7D4FF',
-};
-
-const viewGridStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: '1fr 1fr',
-  gap: 6,
-};
-
-const viewButtonStyle: CSSProperties = {
-  minHeight: 34,
-  border: '1px solid rgba(255, 255, 255, 0.12)',
-  borderRadius: 6,
-  background: 'rgba(255, 255, 255, 0.055)',
-  color: '#D7E1DD',
-  cursor: 'pointer',
-  fontSize: 12,
-  lineHeight: 1.1,
-  padding: '0 8px',
-};
-
-const activeViewButtonStyle: CSSProperties = {
-  background: 'rgba(114, 184, 255, 0.22)',
-  border: '1px solid rgba(114, 184, 255, 0.7)',
-  color: '#FFFFFF',
-  boxShadow: '0 0 18px rgba(114, 184, 255, 0.18)',
-};
-
-const labelStyle: CSSProperties = {
-  display: 'block',
-  color: '#B9C4BF',
-  fontSize: 12,
-  marginBottom: 8,
-};
-
-const selectStyle: CSSProperties = {
-  width: '100%',
-  height: 38,
-  borderRadius: 6,
-  border: '1px solid rgba(255, 255, 255, 0.16)',
-  background: '#1A262B',
-  color: '#FFFFFF',
-  padding: '0 10px',
-};
-
-const toggleStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 10,
-  color: '#E9F0ED',
-  fontSize: 13,
-  cursor: 'pointer',
-};
-
-// 在底部新增 CSS-in-JS 样式
-const detailsStyle: CSSProperties = {
-  background: 'rgba(255, 255, 255, 0.05)',
-  borderRadius: '6px',
-  border: '1px solid rgba(255,255,255,0.1)',
-  overflow: 'hidden',
-};
-const summaryStyle: CSSProperties = {
-  padding: '10px 12px',
-  fontSize: '12px',
-  color: '#9DD8C7',
-  cursor: 'pointer',
-  fontWeight: 'bold',
-  listStyle: 'none',
-};
-const advancedPanelStyle: CSSProperties = {
-  padding: '12px',
-  borderTop: '1px solid rgba(255,255,255,0.1)',
-};

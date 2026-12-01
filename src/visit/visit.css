@@ -1,6 +1,7 @@
 .visit-app {
-  height: 100%;
+  min-height: 100vh;
   overflow: auto;
+  color-scheme: light;
   background: #f3f6f4;
   color: #172d28;
   font: 15px/1.6 system-ui, 'Microsoft YaHei', sans-serif;
