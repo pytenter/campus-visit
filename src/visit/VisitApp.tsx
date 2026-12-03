@@ -245,17 +245,22 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
 }
 
 function TaskSettlement({ task, state, dispatch }: { task: Task; state: VisitState; dispatch: Dispatch }) {
+  const [minutes, setMinutes] = useState('');
+  const [stars, setStars] = useState('');
   const rating = state.ratings.find((item) => item.taskId === task.id);
   const credit = state.credits.find((item) => item.taskId === task.id);
   return <>
     <p className="rating">{rating ? `访客评分 · ${rating.stars} 星${rating.comment ? ` · ${rating.comment}` : ''}` : '访客尚未评分'}</p>
-    {task.minutes !== undefined ? <p>已核销 · {task.minutes} 分钟{credit && ` · 到账 ${credit.points} 分`}</p> : <form className="inline-form" onSubmit={(event) => {
+    {task.minutes !== undefined ? <p>已核销 · {task.minutes} 分钟{credit?.starsAtSettlement != null && ` · 核销评分 ${credit.starsAtSettlement} 星`}{credit && ` · 到账 ${credit.points} 分`}</p> : <form className="inline-form" onSubmit={(event) => {
       event.preventDefault();
-      const fields = new FormData(event.currentTarget);
-      dispatch({ type: 'settle', taskId: task.id, minutes: Number(fields.get('minutes')), at: new Date().toISOString() });
+      dispatch({ type: 'settle', taskId: task.id, minutes: Number(minutes), stars: Number(stars), at: new Date().toISOString() });
     }} aria-label={`第 ${task.number} 组核销`}>
-      <label>服务时长（分钟）<input name="minutes" type="number" min="1" step="1" required /></label>
-      <button type="submit">确认核销</button>
+      <label>服务时长（分钟）<input name="minutes" type="number" min="1" step="1" required value={minutes} onChange={(event) => setMinutes(event.target.value)} /></label>
+      <label>核销评分<select name="stars" required value={stars} onChange={(event) => setStars(event.target.value)}>
+        <option value="" disabled>选择星级</option>
+        {[1, 2, 3, 4, 5].map((score) => <option key={score} value={score}>{score} 星</option>)}
+      </select></label>
+      <button type="submit" disabled={!Number.isSafeInteger(Number(minutes)) || Number(minutes) < 1 || !stars}>确认核销</button>
     </form>}
   </>;
 }
@@ -294,22 +299,40 @@ function StudentPage({ state, student, dispatch }: {
     ...credits.map((credit) => {
       const task = state.tasks.find((item) => item.id === credit.taskId);
       const visit = state.visits.find((item) => item.id === task?.visitId);
-      const title = task ? `${visit?.name ?? '导览任务'} · 第 ${task.number} 组` : '导览任务';
+      const title = visit ? `导览服务 · ${visit.name}` : '导览服务';
       const rating = credit.starsAtSettlement === undefined ? '历史结算'
-        : credit.starsAtSettlement === null ? '核销时未评分' : `核销时 ${credit.starsAtSettlement} 星`;
-      const detail = task ? `${task.minutes} 分钟 · ${task.count} 人 · ${rating}` : rating;
+        : credit.starsAtSettlement === null ? '核销时未评分' : `核销评分 ${credit.starsAtSettlement} 星`;
+      const detail = task?.minutes !== undefined ? `第 ${task.number} 组 · ${task.minutes} 分钟 · ${task.count} 人 · ${rating}` : rating;
       return { id: `credit-${credit.taskId}`, title, detail, at: credit.at, points: credit.points };
     }),
-    ...redemptions.map((item) => ({ id: `redeem-${item.id}`, title: item.rewardName, detail: '积分兑换', at: item.at, points: -item.cost })),
+    ...redemptions.map((item) => ({ id: `redeem-${item.id}`, title: `兑换 · ${item.rewardName}`, detail: null, at: item.at, points: -item.cost })),
   ].sort((first, second) => second.at.localeCompare(first.at));
 
-  const creditRow = (entry: typeof ledger[number]) => <div className="credit" key={entry.id}>
-    <div><strong>{entry.title}</strong><small>{entry.detail}</small></div>
-    <span className={entry.points < 0 ? 'credit-cost' : 'credit-earning'}>
-      {entry.points < 0 ? `−${Math.abs(entry.points)}` : `+${entry.points}`} 分
-    </span>
-    <time dateTime={entry.at}>{new Date(entry.at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}</time>
-  </div>;
+  const formatDate = (date: Date) => date.toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  const today = formatDate(new Date());
+  const yesterday = formatDate(new Date(Date.now() - 86_400_000));
+
+  function renderLedger(entries: typeof ledger) {
+    const days = new Map<string, typeof ledger>();
+    for (const entry of entries) {
+      const date = formatDate(new Date(entry.at));
+      const day = days.get(date);
+      if (day) day.push(entry);
+      else days.set(date, [entry]);
+    }
+    return Array.from(days, ([date, day]) => <div className="ledger-day" key={date}>
+      <h3>{date === today ? '今天' : date === yesterday ? '昨天' : date}</h3>
+      <ul>{day.map((entry) => <li className="ledger-entry" key={entry.id}>
+        <div><strong>{entry.title}</strong>{entry.detail && <small>{entry.detail}</small>}</div>
+        <div className="ledger-amount">
+          <strong className={entry.points < 0 ? 'credit-cost' : 'credit-earning'}>
+            {entry.points < 0 ? `−${Math.abs(entry.points)}` : `+${entry.points}`} 分
+          </strong>
+          <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}</time>
+        </div>
+      </li>)}</ul>
+    </div>);
+  }
 
   function redeem() {
     if (selection && dispatch({ type: 'redeem', student, id: selection.id, rewardId: selection.reward.id, at: new Date().toISOString() })) {
@@ -381,10 +404,10 @@ function StudentPage({ state, student, dispatch }: {
     <section className="visit-stack student-section" aria-labelledby="ledger-heading">
       <h2 id="ledger-heading">积分流水</h2>
       {ledger.length === 0 ? <p className="empty student-empty">暂无积分流水。</p> : <div className="visit-card records-card">
-        {ledger.slice(0, 5).map(creditRow)}
+        {renderLedger(ledger.slice(0, 5))}
         {ledger.length > 5 && <details className="older-credits">
           <summary>查看更早的 {ledger.length - 5} 条记录</summary>
-          {ledger.slice(5).map(creditRow)}
+          {renderLedger(ledger.slice(5))}
         </details>}
       </div>}
     </section>

@@ -74,7 +74,7 @@ export type Action =
   | { type: 'claim'; taskId: string; student: Student }
   | { type: 'confirm' | 'end'; visitId: string }
   | { type: 'rate'; taskId: string; stars: number; comment: string }
-  | { type: 'settle'; taskId: string; minutes: number; at: string }
+  | { type: 'settle'; taskId: string; minutes: number; stars: number; at: string }
   | { type: 'redeem'; id: string; student: Student; rewardId: Reward['id']; at: string };
 
 export function studentBalance(state: VisitState, student: Student) {
@@ -165,10 +165,11 @@ export function updateState(state: VisitState, action: Action): VisitState {
     }] };
   }
   if (!Number.isSafeInteger(action.minutes) || action.minutes < 1 || task.minutes !== undefined
+    || !Number.isInteger(action.stars) || action.stars < 1 || action.stars > 5
     || state.credits.some((credit) => credit.taskId === task.id)) return state;
-  const starsAtSettlement = state.ratings.find((rating) => rating.taskId === task.id)?.stars ?? null;
+  const starsAtSettlement = action.stars;
   // The coefficient is expressed in tenths to keep rounding at half points consistent.
-  const coefficientTenths = starsAtSettlement === null ? 10 : starsAtSettlement + 7;
+  const coefficientTenths = starsAtSettlement + 7;
   const points = Math.round((action.minutes + task.count) * coefficientTenths / 20);
   return {
     ...state,

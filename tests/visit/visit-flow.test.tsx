@@ -160,10 +160,18 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   click('管理端');
   expect(screen.getByText('访客评分 · 5 星 · 时间安排合适')).toBeVisible();
   expect(screen.getByText('访客尚未评分')).toBeVisible();
+  const unsettled = readState();
+  const attempt = { type: 'settle', taskId: unsettled.tasks[0].id, minutes: 60, stars: 0, at: '2026-11-30T05:00:00Z' } as const;
+  expect(updateState(unsettled, attempt)).toBe(unsettled);
+  expect(updateState(unsettled, { ...attempt, stars: 4, minutes: 0 })).toBe(unsettled);
   for (const number of [1, 2]) {
     const settlement = within(screen.getByRole('form', { name: `第 ${number} 组核销` }));
+    const confirm = settlement.getByRole('button', { name: '确认核销' });
     fireEvent.change(settlement.getByLabelText('服务时长（分钟）'), { target: { value: '60' } });
-    fireEvent.click(settlement.getByRole('button', { name: '确认核销' }));
+    expect(confirm).toBeDisabled();
+    fireEvent.change(settlement.getByLabelText('核销评分'), { target: { value: number === 1 ? '4' : '3' } });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
   }
 
   app.unmount();
@@ -171,17 +179,18 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   click('管理端');
   expect(screen.queryByRole('button', { name: '确认核销' })).not.toBeInTheDocument();
   const saved = readState();
-  expect(updateState(saved, { type: 'settle', taskId: saved.tasks[0].id, minutes: 60, at: '2026-11-30T05:00:00Z' })).toBe(saved);
+  expect(updateState(saved, { ...attempt, stars: 5 })).toBe(saved);
   expect(saved.credits).toHaveLength(2);
   click('学生端');
-  expect(screen.getByText('+54 分')).toBeVisible();
+  expect(screen.getByText('+50 分')).toBeVisible();
+  expect(screen.getByText('第 1 组 · 60 分钟 · 30 人 · 核销评分 4 星')).toBeVisible();
   expect(screen.getByText('已核销 · 60 分钟')).toBeVisible();
   fireEvent.change(screen.getByLabelText('当前学生'), { target: { value: '学生 B' } });
   const points = within(screen.getByRole('region', { name: '积分流水' }));
   expect(points.getByText('+45 分')).toBeVisible();
   const lateRating = updateState(saved, { type: 'rate', taskId: saved.tasks[1].id, stars: 5, comment: '' });
   expect(lateRating.ratings).toHaveLength(2);
-  expect(lateRating.credits[1]).toMatchObject({ points: 45, starsAtSettlement: null });
+  expect(lateRating.credits[1]).toMatchObject({ points: 45, starsAtSettlement: 3 });
 }, 10000);
 
 it('shows ended visits awaiting settlement first and orders completed ones by visit date', () => {
@@ -215,7 +224,7 @@ it('redeems badminton from two settled visits, records the debit and retains the
     })),
     ratings: ['visit-1', 'visit-2'].map((visitId) => ({ taskId: `${visitId}-1`, stars: 5, comment: '' })),
   };
-  const settle = (current: VisitState, taskId: string) => updateState(current, { type: 'settle', taskId, minutes: 60, at });
+  const settle = (current: VisitState, taskId: string) => updateState(current, { type: 'settle', taskId, minutes: 60, stars: 5, at });
   const afterFirst = settle(state, state.tasks[0].id);
   const action = { type: 'redeem', id: 'badminton-voucher', student: '学生 A', rewardId: 'badminton', at } as const;
   expect(updateState(afterFirst, action)).toBe(afterFirst);
@@ -235,7 +244,10 @@ it('redeems badminton from two settled visits, records the debit and retains the
   click('兑换羽毛球场 1 小时');
   expect(screen.getByText(/兑换后剩余 8 分/)).toBeVisible();
   click('确认兑换');
-  expect(screen.getByText('−100 分')).toBeVisible();
+  const ledger = within(screen.getByRole('region', { name: '积分流水' }));
+  expect(ledger.getByText('−100 分')).toBeVisible();
+  expect(ledger.getByText('兑换 · 羽毛球场 1 小时')).toBeVisible();
+  expect(ledger.getAllByRole('heading', { level: 3 })).toHaveLength(2);
   expect(screen.getByText('羽毛球场 1 小时 · 已扣 100 分')).toBeVisible();
   expect(screen.getByRole('button', { name: '兑换羽毛球场 1 小时' })).toBeDisabled();
   const redeemed = readState();

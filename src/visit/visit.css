@@ -138,11 +138,19 @@
 .visit-app .secondary-button:hover { background: #f0f7f2; }
 .records-card { padding: 0 16px; }
 .records-card > .credit:first-child { border-top: 0; }
-.credit { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(62px, auto); align-items: baseline; gap: 2px 16px; padding-block: 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
-.credit time { font-size: var(--type-small); color: var(--muted); grid-area: 1 / 2; }
+.credit { display: grid; align-items: baseline; gap: 2px 16px; padding-block: 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.ledger-day { padding-top: 12px; }
+.ledger-day + .ledger-day { border-top: 1px solid var(--border); }
+.ledger-day h3 { margin: 0; color: var(--muted); font-size: var(--type-small); }
+.ledger-day ul { list-style: none; padding: 0; margin: 0; }
+.ledger-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: baseline; padding-block: 12px; overflow-wrap: anywhere; }
+.ledger-entry + .ledger-entry { border-top: 1px solid var(--border); }
+.ledger-entry small, .ledger-entry time { display: block; color: var(--muted); font-size: var(--type-small); }
+.ledger-entry time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ledger-amount { text-align: right; }
 .credit-earning, .credit-cost { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.credit-earning { grid-area: 1 / 3; justify-self: end; color: var(--accent); }
-.credit-cost { grid-area: 1 / 3; justify-self: end; color: var(--muted); }
+.credit-earning { color: var(--accent); }
+.credit-cost { color: var(--muted); }
 .redemption { grid-template-columns: minmax(0, 1fr) auto; }
 .redemption span { color: var(--muted); font-size: var(--type-small); }
 .redemption code { overflow-wrap: anywhere; }
@@ -163,8 +171,5 @@
   .site-bar, .visit-main { width: calc(100% - 28px); }
   .site-bar nav { flex-basis: 100%; margin-left: 0; }
   .booking-form button { margin-top: 0; align-self: end; }
-  .credit { grid-template-columns: minmax(0, 1fr) auto; }
-  .credit time { grid-area: 2 / 1 / auto / -1; }
-  .credit-cost, .credit-earning { grid-area: 1 / 2; }
   .redemption { grid-template-columns: minmax(0, 1fr); }
 }
