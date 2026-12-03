@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { DEFAULT_CONFIG } from '../../src/simulation/config';
 import { SimulationEngine } from '../../src/simulation/engine';
-import { comparePlans, recommendedPlan } from '../../src/visit/plans';
+import { comparePlans, rankPlans } from '../../src/visit/plans';
 import { updateState } from '../../src/visit/state';
 import type { VisitState } from '../../src/visit/state';
 
@@ -26,17 +26,41 @@ it('injects each crossed batch once and repeats them from zero after reset', () 
   expect(engine.stats.visitorsEntered).toBe(5);
 });
 
-it('splits an odd group with the extra visitor in the first batch and publishes a single-arrival plan as one task', async () => {
-  const [single, split] = await comparePlans(31);
-  expect([single.visitors, split.visitors]).toEqual([31, 31]);
-  expect(split.groups.map((group) => group.count)).toEqual([16, 15]);
+it('runs all 12 combinations and publishes only the exact groups from the selected plan', async () => {
+  const plans = await comparePlans(31);
+  expect(plans).toHaveLength(12);
+  expect(new Set(plans.map((plan) => plan.id)).size).toBe(12);
+  expect(plans.every((plan) => plan.visitors === 31)).toBe(true);
+  for (const gap of [5, 10, 15] as const) {
+    const rows = plans.filter((plan) => plan.choice.gapMinutes === gap);
+    expect(rows.map((plan) => plan.choice.pickupPolicy)).toEqual(['shared-priority', 'dedicated', 'timed-slots']);
+    for (const plan of rows) {
+      expect(plan.groups.map((group) => group.count)).toEqual([16, 15]);
+      expect(plan.groups[1].arrive).toBe(`12:${String(gap).padStart(2, '0')}`);
+    }
+  }
+  const single = plans[0];
+  const split = plans[3];
   const state: VisitState = {
     visits: [{ id: 'test', name: '验收团', count: 31, date: '2026-11-30', status: 'pending' }],
     tasks: [], ratings: [], credits: [], redemptions: [],
   };
-  const published = updateState(state, { type: 'publish', visitId: 'test', plan: single.id, groups: single.groups });
+  const published = updateState(state, { type: 'publish', visitId: 'test', plan: single.choice, groups: single.groups });
   expect(published.tasks).toHaveLength(1);
   expect(published.tasks[0].count).toBe(31);
-  expect(recommendedPlan([{ ...single, p95: 10, abandonRate: 0.02 }, { ...split, p95: 9, abandonRate: 0.03 }])).toBeUndefined();
-  expect(recommendedPlan([{ ...single, p95: 10, abandonRate: 0.02 }, { ...split, p95: 9, abandonRate: 0.02 }])).toBe('split');
+  expect(published.visits[0].plan).toEqual(single.choice);
+  const wrongGroups = [split.groups[0], { ...split.groups[1], arrive: '12:15' }];
+  expect(updateState(state, { type: 'publish', visitId: 'test', plan: split.choice, groups: wrongGroups })).toBe(state);
+});
+
+it('ranks by abandonment, then P95, then guide count, with incomplete samples last', () => {
+  const single = { id: 'one', choice: { gapMinutes: null, pickupPolicy: 'dedicated' }, groups: [
+    { number: 1, count: 60, place: '校门', meet: '11:45', arrive: '12:00' },
+  ], p95: 10, visitorP95: 10, abandonRate: 0.02, visitors: 60 } as const;
+  const one = { ...single, groups: [...single.groups] };
+  const two = { ...one, id: 'two', groups: [...one.groups, { ...one.groups[0], number: 2 }], p95: 9, abandonRate: 0.03 };
+  expect(rankPlans([two, one]).map(({ id }) => id)).toEqual(['one', 'two']);
+  expect(rankPlans([one, { ...two, abandonRate: 0.02 }])[0].id).toBe('two');
+  expect(rankPlans([{ ...two, p95: 10, abandonRate: 0.02 }, one])[0].id).toBe('one');
+  expect(rankPlans([{ ...one, p95: null }, two])[0].id).toBe('two');
 });

@@ -1,4 +1,5 @@
-import type { PlanId, VisitGroup } from './plans';
+import { isSupportedPlan, isValidVisitCount, visitGroups } from './plans';
+import type { PlanChoice, SavedVisitPlan, VisitGroup } from './plans';
 
 export const STUDENTS = ['学生 A', '学生 B'] as const;
 export const REWARDS = [
@@ -17,7 +18,7 @@ export interface Visit {
   count: number;
   date: string;
   status: VisitStatus;
-  plan?: PlanId;
+  plan?: SavedVisitPlan;
 }
 
 export interface Task extends VisitGroup {
@@ -69,7 +70,7 @@ export function readState(): VisitState {
 
 export type Action =
   | { type: 'book'; id: string; name: string; count: number; date: string }
-  | { type: 'publish'; visitId: string; plan: PlanId; groups: VisitGroup[] }
+  | { type: 'publish'; visitId: string; plan: PlanChoice; groups: VisitGroup[] }
   | { type: 'claim'; taskId: string; student: Student }
   | { type: 'confirm' | 'end'; visitId: string }
   | { type: 'rate'; taskId: string; stars: number; comment: string }
@@ -106,7 +107,7 @@ export function updateState(state: VisitState, action: Action): VisitState {
   if (action.type === 'book') {
     const { id, name, count, date } = action;
     if (!name.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(date)
-      || !Number.isInteger(count) || count < 2 || count > 60
+      || !isValidVisitCount(count)
       || state.visits.some((visit) => visit.id === id)) return state;
     return { ...state, visits: [...state.visits, { id, name: name.trim(), count, date, status: 'pending' }] };
   }
@@ -120,17 +121,20 @@ export function updateState(state: VisitState, action: Action): VisitState {
     ));
     switch (action.type) {
       case 'publish': {
-        const groups = action.groups;
-        if (visit.status !== 'pending' || tasks.length || groups.length !== (action.plan === 'single' ? 1 : 2)
-          || groups.some((group, index) => group.number !== index + 1 || !group.place.trim()
-            || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(group.meet) || group.meet >= group.arrive
-            || !Number.isInteger(group.count) || group.count < 1)
-          || groups.reduce((sum, group) => sum + group.count, 0) !== visit.count) return state;
+        if (visit.status !== 'pending' || tasks.length || !isSupportedPlan(action.plan)) return state;
+        const groups = visitGroups(visit.count, action.plan.gapMinutes);
+        const settings = action.groups;
+        if (groups.length !== settings.length || groups.some((group, index) => {
+          const draft = settings[index];
+          return draft.number !== group.number || draft.count !== group.count || draft.arrive !== group.arrive
+            || !draft.place.trim() || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(draft.meet) || draft.meet >= group.arrive;
+        })) return state;
         return {
           ...state,
           visits: setVisit({ status: 'recruiting', plan: action.plan }),
-          tasks: [...state.tasks, ...groups.map((group): Task => ({
-            ...group, place: group.place.trim(), id: `${visit.id}-${group.number}`, visitId: visit.id,
+          tasks: [...state.tasks, ...groups.map((group, index): Task => ({
+            ...group, place: settings[index].place.trim(), meet: settings[index].meet,
+            id: `${visit.id}-${group.number}`, visitId: visit.id,
           }))],
         };
       }

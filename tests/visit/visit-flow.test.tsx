@@ -73,18 +73,38 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(screen.getByText('待安排')).toBeVisible();
   click('管理端');
   click('比较接待方案');
-  const table = await screen.findByRole('table', { name: '明湖餐厅接待方案比较' }, { timeout: 6000 });
+  const table = await screen.findByRole('table', { name: '明湖餐厅接待方案比较' }, { timeout: 7000 });
   const rows = within(table).getAllByRole('row').slice(1);
-  expect(rows).toHaveLength(2);
+  expect(rows).toHaveLength(3);
+  const firstChoice = within(rows[0]).getByRole('radio');
+  expect(firstChoice).toBeChecked();
+  expect(within(rows[0]).getByText('推荐')).toBeVisible();
+  expect(screen.getAllByText('推荐')).toHaveLength(1);
+  expect(screen.queryByText(/已选 ·/)).not.toBeInTheDocument();
+  expect(within(table).getAllByRole('columnheader').slice(-3).map((cell) => cell.textContent))
+    .toEqual(['访客 P95', '原有就餐者 P95', '原有就餐者放弃率']);
   for (const row of rows) {
-    expect(within(row).getByText('实际注入 60 人')).toBeVisible();
-    expect(within(row).getByText(/\d\.\d 秒/)).toBeVisible();
-    expect(within(row).getAllByText(/\d\.\d{2}%/)).toHaveLength(2);
+    expect(within(row).queryByText(/实际注入/)).not.toBeInTheDocument();
+    expect(within(row).getAllByText(/\d\.\d{2} 秒/)).toHaveLength(2);
+    expect(within(row).getByText(/\d\.\d{2}%/)).toBeVisible();
   }
-  fireEvent.click(screen.getByRole('radio', { name: '两批错峰' }));
+  const disclosure = screen.getByRole('button', { name: '展开其他 9 个方案' });
+  expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(disclosure);
+  expect(within(table).getAllByRole('radio')).toHaveLength(12);
+  expect(firstChoice).toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: '收起其他方案' }));
+  expect(within(table).getAllByRole('radio')).toHaveLength(3);
+  const splitChoice = within(table).getAllByRole('radio', { name: /^2 组 · 间隔 \d+ 分钟 · 分时限额与引导$/ })[0];
+  const gap = Number(splitChoice.getAttribute('aria-label')?.match(/间隔 (\d+) 分钟/)?.[1]);
+  const secondArrival = `12:${String(gap).padStart(2, '0')}`;
+  fireEvent.click(splitChoice);
+  expect(firstChoice).not.toBeChecked();
+  expect(splitChoice).toBeChecked();
   fireEvent.change(screen.getAllByLabelText('集合地点')[0], { target: { value: '东门' } });
   click('发布讲解任务');
-  expect(readState().tasks.map(({ count, arrive }) => [count, arrive])).toEqual([[30, '12:00'], [30, '12:15']]);
+  expect(readState().tasks.map(({ count, arrive }) => [count, arrive])).toEqual([[30, '12:00'], [30, secondArrival]]);
+  expect(readState().visits[0].plan).toEqual({ gapMinutes: gap, pickupPolicy: 'timed-slots' });
 
   click('访客端');
   expect(screen.getByText('讲解员招募中')).toBeVisible();
@@ -105,7 +125,8 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   click('访客端');
   expect(screen.getByText('参观行程')).toBeVisible();
   expect(screen.getByText('11:45 · 东门集合')).toBeVisible();
-  expect(screen.getByText('12:15 · 到达明湖餐厅')).toBeVisible();
+  expect(screen.getByText(`${secondArrival} · 到达明湖餐厅`)).toBeVisible();
+  expect(screen.getByText('餐厅取餐方式 · 分时限额与引导')).toBeVisible();
   expect(screen.queryByRole('button', { name: '提交评分' })).not.toBeInTheDocument();
 
   click('管理端');

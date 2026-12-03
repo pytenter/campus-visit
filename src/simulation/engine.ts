@@ -81,6 +81,7 @@ export class SimulationEngine {
   private running = false;
   private waitTimes: number[] = [];
   private originalDinerWaits: number[] = [];
+  private visitorWaits: number[] = [];
   private visitorBatches: VisitorBatch[] = [];
   private nextBatch = 0;
   private reportedPickupCount = 0;
@@ -127,6 +128,7 @@ export class SimulationEngine {
     this.arrivalAccum = 0;
     this.waitTimes = [];
     this.originalDinerWaits = [];
+    this.visitorWaits = [];
     this.reportedPickupCount = 0;
     this.totalCycleTime = 0;
     this.cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
@@ -147,6 +149,10 @@ export class SimulationEngine {
   /** 原有就餐者加入队列到开始服务的 P95；与公平对照的进门到服务口径分开记录。 */
   get originalDinerWaitP95(): number | null {
     return this.originalDinerWaits.length ? percentile(this.originalDinerWaits, 0.95) : null;
+  }
+
+  get visitorWaitP95(): number | null {
+    return this.visitorWaits.length ? percentile(this.visitorWaits, 0.95) : null;
   }
 
   get isRunning() {
@@ -679,10 +685,9 @@ export class SimulationEngine {
           first.stateTimer = 0;
           first.stateDuration = Math.max(0.5, win.serviceMean + first.serviceVariation * win.serviceStd);
           first.serviceStartedAtTime = this.stats.elapsedTime;
-          if (first.source === 'diner') {
-            const queueWait = this.stats.elapsedTime - (first.waitStartTime ?? this.stats.elapsedTime);
-            this.originalDinerWaits.push(queueWait);
-          }
+          const queueWait = this.stats.elapsedTime - (first.waitStartTime ?? this.stats.elapsedTime);
+          const waits = first.source === 'diner' ? this.originalDinerWaits : this.visitorWaits;
+          waits.push(queueWait);
           first.target = {
             x: win.position.x + 1.5,
             z: win.position.z,

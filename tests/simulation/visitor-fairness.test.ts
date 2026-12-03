@@ -41,6 +41,9 @@ describe('visitor batches with fair pickup policies', () => {
     expect(engine.stats.originalDinersEntered).toBe(0);
     expect(engine.stats.originalDinersAbandonedQueue).toBe(0);
     expect(engine.originalDinerWaitP95).toBeNull();
+    expect(engine.visitorWaitP95).not.toBeNull();
+    engine.reset();
+    expect(engine.visitorWaitP95).toBeNull();
   });
 
   it.each(['shared-priority', 'dedicated', 'timed-slots'] as const)(
@@ -71,6 +74,7 @@ describe('visitor batches with fair pickup policies', () => {
       expect(withVisitors.stats.originalDinersEntered).toBe(16);
       expect(withVisitors.stats.visitorsEntered).toBe(7);
       expect(withVisitors.stats.totalEntered).toBe(23);
+      expect(baseline.visitorWaitP95).toBeNull();
       expect(new Set(withVisitors.agents.map(({ id }) => id)).size).toBe(23);
       expect(withVisitors.agents.filter(({ source }) => source === 'diner').map(arrivalProfile))
         .toEqual(baseline.agents.map(arrivalProfile));

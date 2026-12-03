@@ -88,7 +88,10 @@
 .visit-app tbody tr:last-child > * { border-bottom: 0; }
 .visit-app tr.selected { background: #eaf5ee; }
 .visit-app label.plan-option { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-.visit-app small.recommendation { color: #18583f; width: fit-content; margin-top: 3px; }
+.visit-app small.recommendation { color: #18583f; padding: 1px 7px; }
+.visit-app .plan-disclosure { min-height: 32px; padding: 4px 10px; font-size: 14px; }
+.plan-disclosure::after { content: ''; display: inline-block; margin-left: 8px; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-2px) rotate(45deg); }
+.plan-disclosure[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
 .visit-app .student-selector { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 14px; }
 .student-selector select { min-width: 110px; }
 .student-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

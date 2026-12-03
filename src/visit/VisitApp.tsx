@@ -1,7 +1,8 @@
-import { lazy, Suspense, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { comparePlans, PLAN_LABELS, recommendedPlan } from './plans';
+import { groupingLabel, hasPlanMetrics, MAX_VISITORS, MIN_VISITORS, pickupPolicyLabel, rankPlans, VISIT_PLAN_COUNT, visitPlanLabel } from './plans';
 import type { Plan, VisitGroup } from './plans';
+import { comparePlansInBackground } from './plan-comparison';
 import { canClaim, readState, REWARDS, rewardStock, STORAGE_KEY, studentBalance, STUDENTS, updateState } from './state';
 import type { Action, Student, Task, Visit, VisitState, VisitStatus } from './state';
 import { VisitorNotice } from './VisitorNotice';
@@ -65,7 +66,7 @@ function Visitor({ state, dispatch }: { state: VisitState; dispatch: Dispatch })
       <h2>提交参观预约</h2><p className="route">{ROUTE}</p>
       <form className="booking-form" onSubmit={prepareBooking}>
         <label>团名<input name="name" required pattern=".*\S.*" maxLength={60} placeholder="输入参观团名称" /></label>
-        <label>人数<input name="count" type="number" min="2" max="60" step="1" required defaultValue="60" /></label>
+        <label>人数<input name="count" type="number" min={MIN_VISITORS} max={MAX_VISITORS} step="1" required defaultValue={MAX_VISITORS} /></label>
         <label>意向场次<input name="date" aria-label="意向场次" type="date" required defaultValue={today} /><small>每日午间场</small></label>
         <button type="submit">提交预约</button>
       </form>
@@ -80,6 +81,7 @@ function Visitor({ state, dispatch }: { state: VisitState; dispatch: Dispatch })
       {[...state.visits].reverse().map((visit) => <VisitCard key={visit.id} visit={visit} visitor>
         {(visit.status === 'confirmed' || visit.status === 'ended') && <div className="details">
           <h4>参观行程</h4><p className="route">{ROUTE}</p>
+          {visit.plan && typeof visit.plan === 'object' && <p>餐厅取餐方式 · {pickupPolicyLabel(visit.plan.pickupPolicy)}</p>}
           {state.tasks.filter((task) => task.visitId === visit.id).map((task) => {
             const rating = state.ratings.find((item) => item.taskId === task.id);
             return <div className="group" key={task.id}>
@@ -99,51 +101,83 @@ function percent(value: number | null) {
   return value === null ? '样本不足' : `${(value * 100).toFixed(2)}%`;
 }
 
+function waitTime(value: number | null) {
+  return value === null ? '样本不足' : `${value.toFixed(2)} 秒`;
+}
+
 function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
   const [plans, setPlans] = useState<Plan[]>([]);
+  const [showAllPlans, setShowAllPlans] = useState(false);
   const [selected, setSelected] = useState<Plan>();
   const [groups, setGroups] = useState<VisitGroup[]>([]);
   const [running, setRunning] = useState(false);
+  const [completed, setCompleted] = useState(0);
   const [error, setError] = useState('');
+  const comparison = useRef<AbortController>(null);
+
+  useEffect(() => () => comparison.current?.abort(), []);
+
+  function choosePlan(plan?: Plan) {
+    setSelected(plan);
+    setGroups(plan?.groups ?? []);
+  }
 
   async function compare() {
+    if (comparison.current) return;
+    const request = new AbortController();
+    comparison.current = request;
     setRunning(true);
+    setCompleted(0);
     setError('');
     try {
-      setPlans(await comparePlans(visit.count));
-      setSelected(undefined);
-      setGroups([]);
+      const results = await comparePlansInBackground(visit.count, setCompleted, request.signal);
+      if (request.signal.aborted) return;
+      const ranked = rankPlans(results);
+      setPlans(ranked);
+      setShowAllPlans(false);
+      choosePlan(hasPlanMetrics(ranked[0]) ? ranked[0] : undefined);
     } catch {
-      setError('仿真运行失败，请重试。');
+      if (!request.signal.aborted) setError('仿真运行失败，请重试。');
     } finally {
-      setRunning(false);
+      comparison.current = null;
+      if (!request.signal.aborted) setRunning(false);
     }
   }
-  const recommendation = recommendedPlan(plans);
+  const recommendation = hasPlanMetrics(plans[0]) ? plans[0] : undefined;
+  const visiblePlans = showAllPlans ? plans : plans.slice(0, 3);
   function changeGroup(number: number, changes: Partial<VisitGroup>) {
     setGroups((current) => current.map((group) => group.number === number ? { ...group, ...changes } : group));
   }
   return <div className="details">
-    <button type="button" disabled={running} onClick={() => void compare()}>{running ? '正在计算两套方案…' : '比较接待方案'}</button>
+    <button type="button" disabled={running} onClick={() => void compare()}>{running ? '正在比较接待方案…' : '比较接待方案'}</button>
+    {running && <p role="status">已计算 {completed}/{VISIT_PLAN_COUNT} 个组合</p>}
     {error && <p role="alert">{error}</p>}
     {plans.length > 0 && <>
-      <p className="table-note">仿真估算 · 明湖餐厅午高峰 · {recommendation ? `${PLAN_LABELS[recommendation]}推荐` : '由管理员选择'}</p>
+      {!recommendation && <p>仿真样本不足，请手动选择方案。</p>}
       <div className="table-scroll"><table>
         <caption className="sr-only">明湖餐厅接待方案比较</caption>
-        <thead><tr><th scope="col">方案</th><th scope="col">游客到达</th><th scope="col">原有就餐者 P95 排队</th><th scope="col">原有就餐者放弃率</th><th scope="col">峰值座位利用率</th><th scope="col">讲解员</th></tr></thead>
-        <tbody>{plans.map((plan) => <tr key={plan.id} className={selected?.id === plan.id ? 'selected' : ''}>
-          <th scope="row"><label className="plan-option"><input type="radio" name={`plan-${visit.id}`} disabled={running}
-            checked={selected?.id === plan.id} onChange={() => { setSelected(plan); setGroups(plan.groups); }} />
-            {PLAN_LABELS[plan.id]}</label>{plan.id === recommendation && <small className="recommendation">推荐</small>}</th>
-          <td>{plan.groups.map((group) => `${group.arrive} · ${group.count} 人`).join(' / ')}<small>实际注入 {plan.visitors} 人</small></td>
-          <td>{plan.p95 === null ? '样本不足' : `${plan.p95.toFixed(1)} 秒`}</td>
-          <td>{percent(plan.abandonRate)}</td><td>{percent(plan.peakSeats)}</td><td>{plan.groups.length} 名</td>
+        <thead><tr><th scope="col">分组与间隔</th><th scope="col">取餐方式</th><th scope="col">游客到达</th>
+          <th scope="col" title="约 95% 的访客从加入队列到开始服务的等待时间不超过此值">访客 P95</th>
+          <th scope="col" title="约 95% 的原有就餐者从加入队列到开始服务的等待时间不超过此值">原有就餐者 P95</th>
+          <th scope="col">原有就餐者放弃率</th></tr></thead>
+        <tbody id={`plan-results-${visit.id}`}>{visiblePlans.map((plan) => <tr key={plan.id} className={selected?.id === plan.id ? 'selected' : ''}>
+          <th scope="row"><label className="plan-option"><input type="radio" name={`plan-${visit.id}`}
+            aria-label={visitPlanLabel(plan.choice)} disabled={running} checked={selected?.id === plan.id}
+            onChange={() => choosePlan(plan)} />{groupingLabel(plan.choice.gapMinutes)}
+            {plan.id === recommendation?.id && <small className="recommendation">推荐</small>}</label></th>
+          <td>{pickupPolicyLabel(plan.choice.pickupPolicy)}</td>
+          <td>{plan.groups.map((group) => `${group.arrive} · ${group.count} 人`).join(' / ')}</td>
+          <td>{waitTime(plan.visitorP95)}</td><td>{waitTime(plan.p95)}</td><td>{percent(plan.abandonRate)}</td>
         </tr>)}</tbody>
       </table></div>
+      {plans.length > 3 && <button className="plan-disclosure secondary-button" type="button" aria-expanded={showAllPlans}
+        aria-controls={`plan-results-${visit.id}`} onClick={() => setShowAllPlans((show) => !show)}>
+        {showAllPlans ? '收起其他方案' : `展开其他 ${plans.length - 3} 个方案`}
+      </button>}
     </>}
     {selected && <form className="visit-stack" onSubmit={(event) => {
       event.preventDefault();
-      dispatch({ type: 'publish', visitId: visit.id, plan: selected.id, groups });
+      dispatch({ type: 'publish', visitId: visit.id, plan: selected.choice, groups });
     }}>
       <h4>分组与集合安排</h4>
       {groups.map((group) => <fieldset className="inline-form group-edit" key={group.number}>
@@ -178,7 +212,7 @@ function AdminVisit({ visit, state, dispatch }: { visit: Visit; state: VisitStat
   const claimed = tasks.filter((task) => task.student).length;
   return <VisitCard visit={visit}>
     {visit.status === 'pending' ? <PlanEditor visit={visit} dispatch={dispatch} /> : <div className="details">
-      <div className="section-heading"><h4>{visit.plan && PLAN_LABELS[visit.plan]}</h4><strong>已认领 {claimed}/{tasks.length}</strong></div>
+      <div className="section-heading"><h4>{visit.plan && visitPlanLabel(visit.plan)}</h4><strong>已认领 {claimed}/{tasks.length}</strong></div>
       {tasks.map((task) => <div className="group" key={task.id}>
         <GroupSummary group={task} /><p>{task.student ? `讲解员 · ${task.student}` : '待认领'}</p>
         {visit.status === 'ended' && <TaskSettlement task={task} state={state} dispatch={dispatch} />}
