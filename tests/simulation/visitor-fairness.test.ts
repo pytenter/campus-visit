@@ -42,8 +42,10 @@ describe('visitor batches with fair pickup policies', () => {
     expect(engine.stats.originalDinersAbandonedQueue).toBe(0);
     expect(engine.originalDinerWaitP95).toBeNull();
     expect(engine.visitorWaitP95).not.toBeNull();
+    expect(engine.visitorQueueAbandonRate).toBe(engine.stats.totalLeft / 8);
     engine.reset();
     expect(engine.visitorWaitP95).toBeNull();
+    expect(engine.visitorQueueAbandonRate).toBeNull();
   });
 
   it.each(['shared-priority', 'dedicated', 'timed-slots'] as const)(

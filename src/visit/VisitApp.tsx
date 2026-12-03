@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { groupingLabel, hasPlanMetrics, MAX_VISITORS, MIN_VISITORS, pickupPolicyLabel, rankPlans, VISIT_PLAN_COUNT, visitPlanLabel } from './plans';
+import { canRecommendPlan, groupingLabel, MAX_VISITORS, MIN_VISITORS, pickupPolicyLabel, rankPlans, VISIT_PLAN_COUNT, visitPlanLabel } from './plans';
 import type { Plan, VisitGroup } from './plans';
 import { comparePlansInBackground } from './plan-comparison';
 import { canClaim, readState, REWARDS, rewardStock, STORAGE_KEY, studentBalance, STUDENTS, updateState } from './state';
@@ -183,7 +183,7 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
       const ranked = rankPlans(results);
       setPlans(ranked);
       setShowAllPlans(false);
-      choosePlan(hasPlanMetrics(ranked[0]) ? ranked[0] : undefined);
+      choosePlan(canRecommendPlan(ranked[0]) ? ranked[0] : undefined);
     } catch {
       if (!request.signal.aborted) setError('仿真运行失败，请重试。');
     } finally {
@@ -191,7 +191,9 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
       if (!request.signal.aborted) setRunning(false);
     }
   }
-  const recommendation = hasPlanMetrics(plans[0]) ? plans[0] : undefined;
+  const recommendation = canRecommendPlan(plans[0]) ? plans[0] : undefined;
+  const noPlanMeetsGuardrails = plans.every((plan) => plan.guardrails !== 'met')
+    && plans.some((plan) => plan.guardrails === 'exceeded');
   const visiblePlans = showAllPlans ? plans : plans.slice(0, 3);
   function changeGroup(number: number, changes: Partial<VisitGroup>) {
     setGroups((current) => current.map((group) => group.number === number ? { ...group, ...changes } : group));
@@ -201,7 +203,9 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
     {running && <p role="status">已计算 {completed}/{VISIT_PLAN_COUNT} 个组合</p>}
     {error && <p role="alert">{error}</p>}
     {plans.length > 0 && <>
-      {!recommendation && <p>仿真样本不足，请手动选择方案。</p>}
+      {!recommendation && <p>{noPlanMeetsGuardrails
+        ? '没有方案同时满足原有就餐者的保障线，请手动对照并选择。'
+        : '仿真样本不足，请手动选择方案。'}</p>}
       <div className="table-scroll"><table>
         <caption className="sr-only">明湖餐厅接待方案比较</caption>
         <thead><tr><th scope="col">分组与间隔</th><th scope="col">取餐方式</th><th scope="col">游客到达</th>

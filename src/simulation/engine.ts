@@ -82,6 +82,7 @@ export class SimulationEngine {
   private waitTimes: number[] = [];
   private originalDinerWaits: number[] = [];
   private visitorWaits: number[] = [];
+  private visitorQueueAbandonments = 0;
   private visitorBatches: VisitorBatch[] = [];
   private nextBatch = 0;
   private reportedPickupCount = 0;
@@ -129,6 +130,7 @@ export class SimulationEngine {
     this.waitTimes = [];
     this.originalDinerWaits = [];
     this.visitorWaits = [];
+    this.visitorQueueAbandonments = 0;
     this.reportedPickupCount = 0;
     this.totalCycleTime = 0;
     this.cohorts = { walkIn: emptyCohort(), preorder: emptyCohort() };
@@ -153,6 +155,10 @@ export class SimulationEngine {
 
   get visitorWaitP95(): number | null {
     return this.visitorWaits.length ? percentile(this.visitorWaits, 0.95) : null;
+  }
+
+  get visitorQueueAbandonRate(): number | null {
+    return this.stats.visitorsEntered ? this.visitorQueueAbandonments / this.stats.visitorsEntered : null;
   }
 
   get isRunning() {
@@ -656,6 +662,7 @@ export class SimulationEngine {
     this.stats.totalLeft++;
     this.cohorts[agent.initialIntent].abandoned++;
     if (agent.source === 'diner') this.stats.originalDinersAbandonedQueue++;
+    else this.visitorQueueAbandonments++;
   }
 
   /** 更新窗口队列状态，处理服务进入、出队和订单完成。 */

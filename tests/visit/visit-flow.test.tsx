@@ -78,6 +78,7 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(rows).toHaveLength(3);
   const firstChoice = within(rows[0]).getByRole('radio');
   expect(firstChoice).toBeChecked();
+  expect(firstChoice).toHaveAccessibleName('2 组 · 间隔 10 分钟 · 共队优先');
   expect(within(rows[0]).getByText('推荐')).toBeVisible();
   expect(screen.getAllByText('推荐')).toHaveLength(1);
   expect(screen.queryByText(/已选 ·/)).not.toBeInTheDocument();
@@ -111,7 +112,7 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(firstChoice).toBeChecked();
   fireEvent.click(screen.getByRole('button', { name: '收起其他方案' }));
   expect(within(table).getAllByRole('radio')).toHaveLength(3);
-  const splitChoice = within(table).getAllByRole('radio', { name: /^2 组 · 间隔 \d+ 分钟 · 分时限额与引导$/ })[0];
+  const splitChoice = within(table).getByRole('radio', { name: '2 组 · 间隔 15 分钟 · 共队优先' });
   const gap = Number(splitChoice.getAttribute('aria-label')?.match(/间隔 (\d+) 分钟/)?.[1]);
   const secondArrival = `12:${String(gap).padStart(2, '0')}`;
   fireEvent.click(splitChoice);
@@ -120,7 +121,7 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   fireEvent.change(screen.getAllByLabelText('集合地点')[0], { target: { value: '东门' } });
   click('发布讲解任务');
   expect(readState().tasks.map(({ count, arrive }) => [count, arrive])).toEqual([[30, '12:00'], [30, secondArrival]]);
-  expect(readState().visits[0].plan).toEqual({ gapMinutes: gap, pickupPolicy: 'timed-slots' });
+  expect(readState().visits[0].plan).toEqual({ gapMinutes: gap, pickupPolicy: 'shared-priority' });
 
   click('访客端');
   expect(screen.getByText('讲解员招募中')).toBeVisible();
@@ -142,7 +143,7 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(screen.getByText('参观行程')).toBeVisible();
   expect(screen.getByText('11:45 · 东门集合')).toBeVisible();
   expect(screen.getByText(`${secondArrival} · 到达明湖餐厅`)).toBeVisible();
-  expect(screen.getByText('餐厅取餐方式 · 分时限额与引导')).toBeVisible();
+  expect(screen.getByText('餐厅取餐方式 · 共队优先')).toBeVisible();
   expect(screen.queryByRole('button', { name: '提交评分' })).not.toBeInTheDocument();
 
   click('管理端');

@@ -1,5 +1,5 @@
 import { createScenarioConfig, minghuLunchPeak } from '../simulation/config';
-import type { PickupPolicy } from '../simulation/config';
+import type { PickupPolicy, SimulationConfig } from '../simulation/config';
 import { SimulationEngine } from '../simulation/engine';
 import { PICKUP_POLICIES } from '../simulation/experiment';
 
@@ -23,13 +23,18 @@ export interface VisitGroup {
   arrive: string;
 }
 
-export interface Plan {
+interface DinerMetrics {
+  p95: number | null;
+  abandonRate: number | null;
+}
+
+export interface Plan extends DinerMetrics {
   id: string;
   choice: PlanChoice;
   groups: VisitGroup[];
-  p95: number | null;
   visitorP95: number | null;
-  abandonRate: number | null;
+  visitorAbandonRate: number | null;
+  guardrails: 'met' | 'exceeded' | 'unavailable';
   visitors: number;
 }
 
@@ -41,6 +46,8 @@ const FIRST_ARRIVAL_SECOND = 300;
 const STEP_SECONDS = 0.25;
 const DURATION_SECONDS = 1800;
 const CLEANUP_SECONDS = 15;
+const MAX_DINER_ABANDON_RATE_INCREASE = 0.01;
+const MAX_DINER_P95_INCREASE_SECONDS = 20;
 
 export function pickupPolicyLabel(policy: PickupPolicy) {
   return PICKUP_POLICIES.find(({ id }) => id === policy)?.title ?? policy;
@@ -79,6 +86,9 @@ export function visitGroups(count: number, gapMinutes: ArrivalGap): VisitGroup[]
 
 export async function comparePlans(count: number, onProgress?: (completed: number) => void, signal?: AbortSignal): Promise<Plan[]> {
   if (!isValidVisitCount(count)) throw new RangeError(`预约人数须为 ${MIN_VISITORS}–${MAX_VISITORS} 人的整数。`);
+  signal?.throwIfAborted();
+  const baseConfig = { ...createScenarioConfig(minghuLunchPeak), collectHeatmap: false };
+  const baselines = new Map<PickupPolicy, DinerMetrics>();
   const results: Plan[] = [];
   for (const choice of PLAN_CHOICES) {
     if (signal) {
@@ -86,45 +96,70 @@ export async function comparePlans(count: number, onProgress?: (completed: numbe
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       signal.throwIfAborted();
     }
-    results.push(runPlan(choice, count));
+    let baseline = baselines.get(choice.pickupPolicy);
+    if (!baseline) {
+      baseline = dinerMetrics(simulate({ ...baseConfig, pickupPolicy: choice.pickupPolicy }));
+      baselines.set(choice.pickupPolicy, baseline);
+    }
+    results.push(runPlan(choice, count, baseConfig, baseline));
     onProgress?.(results.length);
   }
   return results;
 }
 
-function runPlan(choice: PlanChoice, count: number): Plan {
-  const groups = visitGroups(count, choice.gapMinutes);
-  const engine = new SimulationEngine({
-    ...createScenarioConfig(minghuLunchPeak),
-    collectHeatmap: false,
-    pickupPolicy: choice.pickupPolicy,
-    visitorBatches: groups.map((group, index) => ({
-      atSecond: FIRST_ARRIVAL_SECOND + index * (choice.gapMinutes ?? 0) * 60, count: group.count,
-    })),
-  });
+function simulate(config: SimulationConfig) {
+  const engine = new SimulationEngine(config);
   engine.start();
   while (engine.stats.elapsedTime < DURATION_SECONDS) {
     engine.step(STEP_SECONDS);
     if (engine.stats.elapsedTime % CLEANUP_SECONDS === 0) engine.cleanup();
   }
-  const stats = engine.stats;
+  return engine;
+}
+
+function dinerMetrics(engine: SimulationEngine): DinerMetrics {
+  const { originalDinersEntered, originalDinersAbandonedQueue } = engine.stats;
+  return { p95: engine.originalDinerWaitP95, abandonRate: originalDinersEntered ? originalDinersAbandonedQueue / originalDinersEntered : null };
+}
+
+export function dinerGuardrailStatus(metrics: DinerMetrics, baseline: DinerMetrics): Plan['guardrails'] {
+  if (metrics.abandonRate === null || baseline.abandonRate === null || metrics.p95 === null || baseline.p95 === null) return 'unavailable';
+  return metrics.abandonRate <= baseline.abandonRate + MAX_DINER_ABANDON_RATE_INCREASE
+    && metrics.p95 <= baseline.p95 + MAX_DINER_P95_INCREASE_SECONDS ? 'met' : 'exceeded';
+}
+
+function runPlan(choice: PlanChoice, count: number, baseConfig: SimulationConfig, baseline: DinerMetrics): Plan {
+  const groups = visitGroups(count, choice.gapMinutes);
+  const engine = simulate({
+    ...baseConfig,
+    pickupPolicy: choice.pickupPolicy,
+    visitorBatches: groups.map((group, index) => ({
+      atSecond: FIRST_ARRIVAL_SECOND + index * (choice.gapMinutes ?? 0) * 60, count: group.count,
+    })),
+  });
+  const metrics = dinerMetrics(engine);
   return {
     id: `${choice.gapMinutes ?? 'single'}-${choice.pickupPolicy}`,
     choice,
     groups,
-    p95: engine.originalDinerWaitP95,
+    ...metrics,
     visitorP95: engine.visitorWaitP95,
-    abandonRate: stats.originalDinersEntered ? stats.originalDinersAbandonedQueue / stats.originalDinersEntered : null,
-    visitors: stats.visitorsEntered,
+    visitorAbandonRate: engine.visitorQueueAbandonRate,
+    guardrails: dinerGuardrailStatus(metrics, baseline),
+    visitors: engine.stats.visitorsEntered,
   };
 }
 
-export function hasPlanMetrics(plan: Plan | undefined): plan is Plan & { abandonRate: number; p95: number } {
-  return plan !== undefined && plan.abandonRate !== null && plan.p95 !== null;
+export function canRecommendPlan(plan: Plan | undefined): plan is Plan & { visitorAbandonRate: number; visitorP95: number } {
+  return plan !== undefined && plan.guardrails === 'met' && plan.visitorAbandonRate !== null && plan.visitorP95 !== null;
 }
 
 export function rankPlans(plans: Plan[]): Plan[] {
-  const ranked = plans.filter(hasPlanMetrics)
-    .sort((a, b) => a.abandonRate - b.abandonRate || a.p95 - b.p95 || a.groups.length - b.groups.length);
-  return [...ranked, ...plans.filter((plan) => !hasPlanMetrics(plan))];
+  const ranked = plans.filter(canRecommendPlan)
+    .sort((a, b) => a.visitorAbandonRate - b.visitorAbandonRate || a.visitorP95 - b.visitorP95 || a.groups.length - b.groups.length);
+  const alternatives = plans.filter((plan) => !canRecommendPlan(plan)).sort((a, b) =>
+    (a.abandonRate ?? Infinity) - (b.abandonRate ?? Infinity)
+      || (a.p95 ?? Infinity) - (b.p95 ?? Infinity) || a.groups.length - b.groups.length,
+  );
+  return [...ranked, ...alternatives];
 }
