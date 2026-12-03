@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { groupingLabel, hasPlanMetrics, MAX_VISITORS, MIN_VISITORS, pickupPolicyLabel, rankPlans, VISIT_PLAN_COUNT, visitPlanLabel } from './plans';
 import type { Plan, VisitGroup } from './plans';
 import { comparePlansInBackground } from './plan-comparison';
@@ -105,6 +106,53 @@ function waitTime(value: number | null) {
   return value === null ? '样本不足' : `${value.toFixed(2)} 秒`;
 }
 
+function MetricHeading({ label, explanation }: { label: string; explanation: string }) {
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<DOMRect>();
+  const open = anchor !== undefined;
+
+  function show() {
+    setAnchor(trigger.current?.getBoundingClientRect());
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    const hide = () => setAnchor(undefined);
+    function onPointerDown(event: PointerEvent) {
+      if (event.target instanceof Node && !trigger.current?.contains(event.target)) hide();
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') hide();
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+    };
+  }, [open]);
+
+  const width = Math.min(220, window.innerWidth - 24);
+  return <th scope="col">
+    <button className="metric-help" ref={trigger} type="button" aria-describedby={id}
+      onMouseEnter={show} onMouseLeave={() => {
+        if (document.activeElement !== trigger.current) setAnchor(undefined);
+      }} onFocus={show} onBlur={() => setAnchor(undefined)} onClick={show}>
+      {label}
+    </button>
+    {createPortal(<span id={id} className="metric-tooltip" role="tooltip" hidden={!anchor} style={anchor && {
+      width,
+      left: Math.max(12, Math.min(anchor.left + (anchor.width - width) / 2, window.innerWidth - width - 12)),
+      bottom: window.innerHeight - anchor.top + 8,
+    }}>{explanation}</span>, document.body)}
+  </th>;
+}
+
 function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [showAllPlans, setShowAllPlans] = useState(false);
@@ -157,9 +205,10 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
       <div className="table-scroll"><table>
         <caption className="sr-only">明湖餐厅接待方案比较</caption>
         <thead><tr><th scope="col">分组与间隔</th><th scope="col">取餐方式</th><th scope="col">游客到达</th>
-          <th scope="col" title="约 95% 的访客从加入队列到开始服务的等待时间不超过此值">访客 P95</th>
-          <th scope="col" title="约 95% 的原有就餐者从加入队列到开始服务的等待时间不超过此值">原有就餐者 P95</th>
-          <th scope="col">原有就餐者放弃率</th></tr></thead>
+          <MetricHeading label="访客 P95" explanation="约 95% 排到窗口的访客，等待不超过此时长。" />
+          <MetricHeading label="原有就餐者 P95" explanation="约 95% 排到窗口的原有就餐者，等待不超过此时长。" />
+          <MetricHeading label="原有就餐者放弃率" explanation="原有就餐者中，因拥堵或排队过久而放弃的比例。" />
+        </tr></thead>
         <tbody id={`plan-results-${visit.id}`}>{visiblePlans.map((plan) => <tr key={plan.id} className={selected?.id === plan.id ? 'selected' : ''}>
           <th scope="row"><label className="plan-option"><input type="radio" name={`plan-${visit.id}`}
             aria-label={visitPlanLabel(plan.choice)} disabled={running} checked={selected?.id === plan.id}
@@ -175,7 +224,7 @@ function PlanEditor({ visit, dispatch }: { visit: Visit; dispatch: Dispatch }) {
         {showAllPlans ? '收起其他方案' : `展开其他 ${plans.length - 3} 个方案`}
       </button>}
     </>}
-    {selected && <form className="visit-stack" onSubmit={(event) => {
+    {selected && <form className="visit-stack plan-setup" onSubmit={(event) => {
       event.preventDefault();
       dispatch({ type: 'publish', visitId: visit.id, plan: selected.choice, groups });
     }}>
@@ -318,7 +367,7 @@ function StudentPage({ state, student, dispatch }: {
     </section>
     <section className="visit-stack student-section" aria-labelledby="redemptions-heading">
       <h2 id="redemptions-heading">我的兑换</h2>
-      {redemptions.length === 0 ? <p className="empty student-empty">暂无兑换记录。</p> : <div className="student-records">
+      {redemptions.length === 0 ? <p className="empty student-empty">暂无兑换记录。</p> : <div className="visit-card records-card">
         {[...redemptions].reverse().map((item) => <div className="credit redemption" key={item.id}>
           <strong>{item.rewardName} · 已扣 {item.cost} 分</strong>
           <span>演示凭证 <code>{item.id}</code></span>
@@ -327,7 +376,7 @@ function StudentPage({ state, student, dispatch }: {
     </section>
     <section className="visit-stack student-section" aria-labelledby="ledger-heading">
       <h2 id="ledger-heading">积分流水</h2>
-      {ledger.length === 0 ? <p className="empty student-empty">暂无积分流水。</p> : <div className="visit-card ledger-records">
+      {ledger.length === 0 ? <p className="empty student-empty">暂无积分流水。</p> : <div className="visit-card records-card">
         {ledger.slice(0, 5).map(creditRow)}
         {ledger.length > 5 && <details className="older-credits">
           <summary>查看更早的 {ledger.length - 5} 条记录</summary>
@@ -362,7 +411,13 @@ function VisitWorkspace() {
     return true;
   };
   const pending = state.visits.filter((visit) => visit.status === 'pending');
-  const scheduled = state.visits.filter((visit) => visit.status !== 'pending');
+  const active = state.visits.filter((visit) => visit.status === 'recruiting' || visit.status === 'confirmed');
+  const awaitingSettlement = new Set(state.tasks
+    .filter((task) => task.student && task.minutes === undefined)
+    .map((task) => task.visitId));
+  const ended = state.visits.filter((visit) => visit.status === 'ended').reverse().sort((a, b) =>
+    Number(awaitingSettlement.has(b.id)) - Number(awaitingSettlement.has(a.id)) || b.date.localeCompare(a.date),
+  );
 
   return <div className="visit-app">
     <header className="site-header"><div className="site-bar"><span className="brand-mark" aria-hidden="true">校</span>
@@ -386,9 +441,13 @@ function VisitWorkspace() {
           {pending.length === 0 && <p className="empty">当前没有待处理预约。</p>}
           {[...pending].reverse().map((visit) => <AdminVisit key={visit.id} visit={visit} state={state} dispatch={dispatch} />)}
         </section>
-        <section className="visit-stack"><h2>已发布场次</h2>
-          {scheduled.length === 0 && <p className="empty">发布讲解任务后，场次会显示在这里。</p>}
-          {[...scheduled].reverse().map((visit) => <AdminVisit key={visit.id} visit={visit} state={state} dispatch={dispatch} />)}
+        <section className="visit-stack" aria-labelledby="active-visits-heading"><h2 id="active-visits-heading">正在进行场次</h2>
+          {active.length === 0 && <p className="empty">暂无正在进行的场次。</p>}
+          {[...active].reverse().map((visit) => <AdminVisit key={visit.id} visit={visit} state={state} dispatch={dispatch} />)}
+        </section>
+        <section className="visit-stack" aria-labelledby="ended-visits-heading"><h2 id="ended-visits-heading">已结束场次</h2>
+          {ended.length === 0 && <p className="empty">暂无已结束的场次。</p>}
+          {ended.map((visit) => <AdminVisit key={visit.id} visit={visit} state={state} dispatch={dispatch} />)}
         </section>
       </>}
       {role === '学生端' && <StudentPage key={student} state={state} student={student} dispatch={dispatch} />}

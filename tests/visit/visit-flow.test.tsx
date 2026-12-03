@@ -83,6 +83,22 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(screen.queryByText(/已选 ·/)).not.toBeInTheDocument();
   expect(within(table).getAllByRole('columnheader').slice(-3).map((cell) => cell.textContent))
     .toEqual(['访客 P95', '原有就餐者 P95', '原有就餐者放弃率']);
+  const visitorMetric = within(table).getByRole('button', { name: '访客 P95' });
+  expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  fireEvent.mouseEnter(visitorMetric);
+  const visitorTooltip = screen.getByRole('tooltip');
+  expect(visitorTooltip).toHaveTextContent('约 95% 排到窗口的访客，等待不超过此时长。');
+  expect(visitorTooltip).toHaveStyle({ top: '', bottom: `${window.innerHeight - visitorMetric.getBoundingClientRect().top + 8}px` });
+  fireEvent.mouseLeave(visitorMetric);
+  expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  fireEvent.focus(within(table).getByRole('button', { name: '原有就餐者 P95' }));
+  expect(screen.getByRole('tooltip')).toHaveTextContent('约 95% 排到窗口的原有就餐者，等待不超过此时长。');
+  fireEvent.keyDown(document, { key: 'Escape' });
+  expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  fireEvent.click(within(table).getByRole('button', { name: '原有就餐者放弃率' }));
+  expect(screen.getByRole('tooltip')).toHaveTextContent('原有就餐者中，因拥堵或排队过久而放弃的比例。');
+  fireEvent.pointerDown(firstChoice);
+  expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   for (const row of rows) {
     expect(within(row).queryByText(/实际注入/)).not.toBeInTheDocument();
     expect(within(row).getAllByText(/\d\.\d{2} 秒/)).toHaveLength(2);
@@ -130,7 +146,10 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(screen.queryByRole('button', { name: '提交评分' })).not.toBeInTheDocument();
 
   click('管理端');
+  expect(within(screen.getByRole('region', { name: '正在进行场次' })).getByText('60 人验收团')).toBeVisible();
   click('结束场次');
+  expect(within(screen.getByRole('region', { name: '已结束场次' })).getByText('60 人验收团')).toBeVisible();
+  expect(within(screen.getByRole('region', { name: '正在进行场次' })).queryByText('60 人验收团')).not.toBeInTheDocument();
   click('访客端');
   const rating = within(screen.getByRole('form', { name: '第 1 组评分' }));
   fireEvent.change(rating.getByLabelText('星级'), { target: { value: '5' } });
@@ -163,6 +182,26 @@ it('uses real 60-person results to publish, confirm, rate and settle a visit acr
   expect(lateRating.ratings).toHaveLength(2);
   expect(lateRating.credits[1]).toMatchObject({ points: 45, starsAtSettlement: null });
 }, 10000);
+
+it('shows ended visits awaiting settlement first and orders completed ones by visit date', () => {
+  const state: VisitState = {
+    ...readState(),
+    visits: [
+      { id: 'new', name: '较新的已核销场次', count: 30, date: '2026-12-03', status: 'ended' },
+      { id: 'old', name: '较早的已核销场次', count: 30, date: '2026-12-02', status: 'ended' },
+      { id: 'unsettled', name: '待核销场次', count: 30, date: '2026-12-01', status: 'ended' },
+    ],
+    tasks: [{
+      id: 'unsettled-1', visitId: 'unsettled', number: 1, count: 30, place: '校门', meet: '11:45', arrive: '12:00', student: '学生 A',
+    }],
+  };
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render(<VisitApp />);
+  click('管理端');
+  const ended = within(screen.getByRole('region', { name: '已结束场次' }));
+  expect(ended.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent))
+    .toEqual(['待核销场次', '较新的已核销场次', '较早的已核销场次']);
+});
 
 it('redeems badminton from two settled visits, records the debit and retains the voucher after reload', () => {
   const at = '2026-11-30T05:00:00Z';
